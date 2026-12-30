@@ -1,0 +1,628 @@
+# THE ENDLESS SET
+## Architectural Design Document & Technical Reference
+
+**Version v1.461 -- generative club system -- single-file Web Audio application**
+**Conceived by Jeroen van Zutphen**
+
+> **On the numbers in this document.** Counts of styles, voices, engines and contracts are
+> stated here as prose, and prose goes stale: this file was last brought up to date at v1.387
+> and by v1.459 it still said "a 25 ms setInterval", "TC1" codes and "36 bars before the end".
+> The engine is the register. `tests/z-how-it-works.js` reads the live counts and the HOW IT
+> WORKS panel derives them at load; if a number here disagrees with that panel, the panel is
+> right. At v1.461 the engine reports: 53 styles, 42 style contracts, 101 record archetypes on
+> 43 styles, 5 producers, 3 resident DJs, 7 night themes, 12 bass models, 10 chord engines
+> (plus 2 pad-only voices), 16 arrangement grammars, 7 scales, 48 voice generators, 19 segment
+> motion kinds, a 25-channel mixer. The file is ~22,000 lines and ~577 functions; the test
+> suite is 77 suites plus a 6-suite sound tier. Section 14 lists what changed since v1.387.
+
+---
+
+# 1. Design thesis
+
+The Endless Set is an autonomous club night in a single HTML file. Three actors share one process:
+
+- a **Composer** that writes complete records -- notes, patterns, grooves, synth-parameter automation, a plan of production moves -- in the *symbolic domain*;
+- a fixed **Renderer** that turns those symbols into sound through a hand-built Web Audio instrument collection;
+- a **DJ** that plans an energy arc, commissions each next record to fit key, tempo and energy, and beat-matches, blends, slams and rides forever.
+
+Four architectural decisions define everything downstream.
+
+**1. Symbolic, never audio-analytical.** The system never inspects rendered audio to make musical decisions. Because the DJ *writes the brief* for every record it will later mix, all DJ-relevant facts -- BPM, key, phrase boundaries, section map, energy contour, cue regions -- are known *by construction*. There is no beat detection, no key detection, no cue scanning. The analysis that exists is utilitarian: autocorrelation pitch detection to re-tune sampled 808s and ambience slices, onset detection and pitched-slice finding on breaks and vocals (`analyzeSample`), loudness metering for gain control, and the Music Lab's level matching. None of it chooses music.
+
+**2. Determinism as identity.** Every record grows from one 31-bit seed through mulberry32, but a seed alone no longer names a record: what does is the **recipe** -- seed, style (and blend partner), key, tempo, energy, producer, persona, the room's sample libraries and the sample picks, the corpus stamp -- frozen at composition as a `ResolvedTrackRecipe` and serialised whole in a **TC8** track code. The same recipe always yields the same record. Draws are split into **forked streams** so that one subsystem's draw count cannot move another's (section 3). Runtime variation is seeded too: every deck step re-seeds the global `RND` from the record and the step, so per-bar mutations, gestures and jams are repeatable in a render.
+
+**3. A fixed sound world.** The Renderer is one studio -- one kit family, twelve bass models, ten chord engines and two pad voices, a shared hall per deck, five producer mastering topologies -- and every record is a different session in the same room. Variation comes from seeded, bounded parameter draws and from the **producer's DNA** (section 8.1), not from new instruments. Since v1.456 the room also has a **level plan**: every instrument is calibrated to the level its lane expects, so the instrument a record draws does not decide how loud its lane is.
+
+**4. One engine, one clock.** Every clock read goes through `NOW()`: `AudioContext.currentTime` live, a hand-advanced clock in an offline render. The identical scheduler, commissioning logic, transition planner and watchdog run in both. Since v1.459 the rule is also enforced in the other direction: what the scheduler writes for a step is timed at that step's audio time, never at `NOW()` (section 2.2), and work that must happen later on the music's clock uses `atTime(t,fn)` rather than a wall-clock timer. An offline render is not a simulation of the system; it *is* the system, run faster than real time.
+
+---
+
+# 2. Application architecture
+
+## 2.1 Layering
+
+The application is one HTML file (~22,000 lines): CSS, the markup of the booth and its panels, and one script in one global scope. Keeping it a single file and a single scope is a decision -- it is how the app is opened, shared and archived -- and v1.459 left it so deliberately. The script still layers cleanly:
+
+```
++--------------------------------------------------------------+
+|  UI layer: booth panels, canvases (pattern grid, arrangement |
+|  with the motion rows, timeline, VUs, spectrum, floor),      |
+|  logs, MIDI-learn, persistence, the bench (?test=1)          |
++--------------------------------------------------------------+
+|  DJ layer: energy arc, crowd model, night phases, themes,    |
+|  style walk, Camelot and tempo planning, commissioning and   |
+|  curation, transition planner, gestures and jams, the ears,  |
+|  watchdog, closer                                            |
++--------------------------------------------------------------+
+|  Music layer: developRecord -- strategy, segment motion,     |
+|  mastering plan, producer DNA, derived sound family, chord / |
+|  pad separation, sketches and their scoring                  |
++--------------------------------------------------------------+
+|  Composer: composeTrack -> composeTrackCore -> composeTrack- |
+|  Raw; corpora (WaivOps tables, FOLKMEL, FOLKRUN); harmony    |
+|  planner; arrangement grammars; floors; validator            |
++--------------------------------------------------------------+
+|  Registry: MUSIC_KNOWLEDGE -- styles {profile, contract,     |
+|  composition, motion, appetite}, producers, DJs -- frozen    |
+|  per record as a ResolvedTrackRecipe                         |
++--------------------------------------------------------------+
+|  Scheduler/transport: Worker clock, lookahead, the step and  |
+|  its lanes, the bar and its parts, per-bar mutation cache    |
++--------------------------------------------------------------+
+|  Renderer: instrument functions (node graphs per note, swept |
+|  when they end), deck graphs built once and parked, the      |
+|  master chain and the fixed IMC finisher                     |
++--------------------------------------------------------------+
+|  Web Audio (+ AudioWorklets) / Web MIDI / localStorage /     |
+|  File System Access                                          |
++--------------------------------------------------------------+
+```
+
+**The registry.** Style definitions live in `STYLE_PROFILE_DATA` and its sibling tables (contracts, composition rows, motion preferences, appetites), from which `MUSIC_KNOWLEDGE` is built once at load: `styles[name] = {name, profile, contract, composition, motion, appetite}`, plus `producers` and `djs`. `STYLES` and `PRODUCTION_DNA` are Proxy facades over it for the older readers. A record's rules are resolved once by `createResolvedTrackRecipe()` into a frozen, fingerprinted snapshot (`tr.rules`, `tr.music.rules`), so nothing mid-record re-reads a live table. A change to what a style *is* is made in the registry and nowhere else.
+
+**Code organisation.** v1.459 split the five largest functions into named parts called in the order they always ran, each verified bit-for-bit against the whole: `playChord` (one function per engine), `bassModels` (one per model), `scheduleDeckStepBody` (seven lanes: `stepDrums`, `stepBreaks`, `stepLeadAndFills`, `stepPercussion`, `stepBass`, `stepHarmony`, `stepExtras`, handed the step it worked out), `onBar` (`barFilters`, `barTextures`, `barGestures`, `barMotion`, `barAcapella`, `barPrimary`, `barCommission`) and `mkDeckAudio` (thirteen builders). `composeTrackRaw` (~3,000 lines) is left whole on purpose: its sections share some 215 names, 23 of them reassigned later and read by helpers defined earlier, and splitting it needs a composer state object as a step of its own.
+
+Data flows downward only at scheduling time. The DJ touches the audio only through deck-level handles and their **owners** (section 2.4); the Composer never touches audio at all -- it emits a plain-object record.
+
+## 2.2 The transport and the scheduler
+
+One transport serves both decks -- beatmatching is a property of the room, not of a deck.
+
+- **The clock.** A blob **Worker** posts every 25 ms; the main thread schedules every sixteenth up to the **lookahead** ahead on the sample-accurate audio clock: 0.14 s normally, 0.9 s while the composer or another heavy task runs, 2.4 s while the tab is hidden. If the Worker fails, cannot be created under a strict CSP, or `clockRescue` sees it never tick (900 ms) or go silent (over 4 s), a `setInterval` takes over. All audible timing is `AudioParam` and `start(t)` timing; the timer only has to wake often enough.
+- **The beatmatch.** `transport.bpm` approaches `transport.targetBpm` by 2% of the gap per scheduled sixteenth (4.5% during a transition whose blend is under 24 bars). A tempo wander of +/-0.15 BPM (`0.1 sin(t/47) + 0.05 sin(t/13.7)`) removes the last machine-grid feel.
+- **One clock for the music (v1.459).** Measured over a simulated 20-minute night with the tab hidden (`tools/timing-census.js`): none of ~35,000 writes the scheduler makes to a sounding deck or the master is timed `NOW()` ahead of its step; the ~1,000 that are timed `NOW()` all set up the deck being loaded, before its first step. Two events that ran on other clocks were moved onto the music's: a speech section that catches up with its section enters on the deck's next downbeat (`deckNextBar`), and the closer's last four seconds are counted on the audio clock (`atTime`). `tests/bu-one-clock.js` holds both.
+- **Robustness.** Tempo is clamped 60-200 with NaN guards; a scheduling burst is capped at 400 steps; a step that throws advances the step pointer, so a composition bug costs a sixteenth, never the transport; a stall guard parks the bands after a long stall; the incoming deck is scheduled first in a two-pass tick during a blend; a commission stuck for 10 s is cleared; `PERF` records how late each tick was and how long it held the main thread. **Auto-ECO** trips on two stalls of over 0.5 s within a minute, and -- checked every 400 ticks -- on sustained lateness: the 95th-percentile tick late by more than 60% of the window, or three ticks past it. A once-a-second **watchdog** (inside `tick()`) rescues total silence by dropping the queued record cold or forcing an emergency commission.
+
+**The step and the bar.** `scheduleDeckStepBody` works out what one sixteenth is -- the section, its mask and purpose, the bar's mutations (`barMutations`, cached per bar and re-seeded from `seed XOR bar*2654435761`), the segment-motion values, the theme and phrase states, the exposure -- into one object, and hands it to the seven lanes in turn. `onBar` runs its parts once per bar on each deck; the primary deck's `barPrimary` plans the transitions and returns true to stop, and `barCommission` fires the commission (section 8.4).
+
+## 2.3 Offline rendering
+
+`NOW()` is the only clock read. In render mode (`?render=N`, 1-60 minutes) the page reloads itself on an `OfflineAudioContext` at 44.1 kHz:
+
+1. `start()` builds the identical engine against the offline context.
+2. The render advances in 10-second hops: `RENDER.clock` moves, `tick()` schedules everything the lookahead would have scheduled across the hop, and each hop waits (up to 8 s) for the fetches and decodes in flight (`trackMedia`), so a sample lands in a render exactly where it would live.
+3. `startRendering()` produces the buffer; it is encoded as 24-bit WAV in 30-second chunks. The render buffer and the parts are held at once (about 37 MB a minute), so a render over 30 minutes asks first.
+
+A render is a genuine new set -- commissioning, blending, gestures and the watchdog all run inside `tick()` -- unless `&seed=<n>` is given: the render prints its seed and `&seed=` seeds `RND` with it, so a render can be repeated exactly. The **radio edit** (`?edit=<code>`, optionally `&full=1`, `&post=1`) reuses this for one record: the arrangement is compressed to a 112-bar single (8/24/8/24/8/24/16, sections borrowed from the record's own form), commissioning and the watchdog are off, and the length comes from the record's BPM. `?batch=N` composes and renders 1-100 solo records into a folder with a manifest.
+
+Two mechanisms keep nested and whole-song renders honest. `offlineBuild(ctx,fn)` is the one place that swaps the context for a nested build (the resampled chord performance, section 7.4) and puts back exactly what was there, so a build inside a build leaves the outer one's modes alone. `musicRenderJob` is the whole-record offline path, and takes options (`maxBars`, `meters`, `onAudio`) instead of being patched: the whole-song renderer of the test tier (`tools/lib/song.js`) plays records through it on a Web Audio emulator for Node (`tools/wa2.js`).
+
+## 2.4 The deck
+
+Each deck is a mixer channel built **once** and parked between records (`parkDeck`), not rebuilt per record; a record's sound is written into it at load (`applyMfx`, `setLowEnd`, the mastering topology, the delays sized to its tempo). The graph, measured on the harness:
+
+```
+voices by lane
+ hats, percussion, clap, snare --> percBus --> percLp ----------------------+
+ kick, breaks, crash, 808 -------------------------------------------------> dry
+ bass --> bassHP ------------------------------------------------------+    |
+ chords --> cBus --> cLp --> cCmp --> cTrue --> cMk --> cGuard(.9) --> tGate --+
+             ^ dub delay: cdIn --> ping-pong --> cwet --> cwetThrow --+          |
+ pad --> padIn --> padHp --> padCmp --> padTrue --> padMk --> padGuard(.95)     |
+         --> padLp --> bloom / widener --> padDry ---------------------------+  |
+ hall: 14 senders --> cRvIn --> cRv --> cRvWet --> cRvLp --> cRvOut -----------+
+ arp --> aBus --> aLp ; modular --> mIn --> delay --> mBus --> mLp ------------+
+ rumble: rIn --> IR --> drive --> HP/LP --> rOut ------------------------------+
+ percussion room and slap: pIn --> room / ping-pong (gated) --> dry            |
+ vinyl bed and needle --> f                                                    v
+                                                          pump (the duck) --> f
+dry --> drumComp ------------------------------------------------------------> f
+f --> fB --> hpf --> hpfB --> g (fader) --> gCut --> isolator (LR4 200 Hz / 2.5 kHz:
+   gLow, gMid, gHigh, each x its gesture layer) --> trim --> mxComp --> mxTrue
+   --> satTrim --> mxSat --> mxCrush --> drive (dws, gated) --> mxTilt --> mxFlt
+   (+ tape lurch and spin) --> mdIn --> one of five mastering topologies (gated)
+   --> mdSum --> master chain
+```
+
+- **The DJ filter** is two cascaded biquads each way (`f`/`fB` lowpass, `hpf`/`hpfB` highpass): 24 dB/oct, because a 12 dB/oct sweep is too gentle for filter mixing.
+- **The pump** carries the bass, chords, pad, hall, arp, modular and rumble and is ducked by the kick. Its floor is `max(.0008, 1-(1-voice.pump)*min(1,pumpAmt)*lowEnd.duckAmount)`, reached in 15 ms; its recovery is `lowEnd.recoverySeconds*(1-.15*(1-amt))`. Both come from the record's **low-end class**, measured from its written bass against its kick rather than from its style: *sustained* (duck x1.08, slow recovery), *shared* (x.85), *offbeat* (x.5), *logdrum* (x.28, under 0.08 s). The class also decides whether the bass takes a highpass placed against the kick's fundamental; the sub and the log drum never do, and four records in five carry none.
+- **The chord lane** has a gentle compressor (2.2:1 at -15 dB) whose browser make-up is cancelled (`trueUp`) and replaced by a computed one (`laneMakeup`, matched to the v1.279 stage at -20 dBFS); then its **guard**, a true-peak lookahead limiter in an AudioWorklet (`cleanBusGuard`, ceiling .9; the pad's .95), with a compressor as the fallback that is unplugged once the worklet runs; then the trance gate. A guard is a backstop: on the first peaks of 53 records it does no decibel of work.
+- **The sends.** The chord dub delay is a ping-pong at 1.5 beats through a 2.4 kHz loop, its feedback solved per record from a ring time (`chordEchoRing`, .06-.55, to .72 under a space move); its return comes back into the chord lane in front of the guard. One hall per deck (a 4.5 s IR; ECO uses the 1.6 s room) takes fourteen senders and returns past every lane bus through its own fixed lowpass. A per-record chord-bus lowpass sweeps +/-0.9-1.6 octaves over 12.5-33 s, at 30% depth while a planned chord move ramps. The percussion room (1.6 s) and a tempo-synced slap carry the hats and percussion with per-hit accent gains; the rumble (a dark convolved boom, capped per style) is ducked by the kick so it lives between hits.
+- **One owner per setting (v1.456).** A long-lived parameter has one writer; anything else that moves it does so through a layer of its own that the browser combines with the owner's -- a gain in series (the isolator's gesture layers, the echo throw, the tape lurch and spin, the rewind's cut), a filter's detune (the wah), a constant source summed into the parameter (`sumLayer`). The owners are named functions (`chordBusFilter`, `padSends`, `percSends`, `deckTrim`, `chordEchoRing`, `bandGesture`, ...), and `layerReset` puts every layer back to rest when a record ends. `tests/br-one-owner-per-setting.js` censuses every write of a 30-minute night.
+- **A stage nobody hears is not processed (v1.456).** The browser processes every fed node whatever the gain after it says, so each optional stage hangs off a gate on its input (`stageGate`): plugged in while it can be heard, unplugged once its level has settled at zero -- the four mastering topologies a record does not use, the drive while parked, the drum parallel compressor, the percussion room, a guard's fallback. A deck feeds seven or eight of its twelve compressors, sample for sample the same sound.
+- **The deck's master FX** is per record: a character compressor (threshold -8 to -11 dB, 2.1-2.8:1; slower and softer on records with a bass and a pad), a saturator scaled by the producer's `satBias`, an optional bit-crush (10.8-7.5 bits), the drive stage (tanh 2.6, 2x oversampled, parked dry and gated, the source of every drive throw, ride, burnout and build), a +/-4 dB tilt at 3.2 kHz, and flutter on a 6 ms delay whose tape-spin layer stretches to 0.49 s for a slam's spin-down. Then the record's **mastering topology** -- clean, glue, punch, dense or air, chosen by the producer's mastering philosophy -- of which only the chosen one is fed.
+
+## 2.5 The master chain
+
+```
+decks --> fx.in --> dry || reverb (3.2 s IR, fed only while its slider is up;
+                    BEFORE the filters so sweeps shape the tail)
+      --> master HP --> master LP                       (live-FX sweeps)
+      --> stutter gate (1/2/4 per beat)  ;  dotted-eighth echo send --> sat.in
+      --> saturator (user "glue", drive .8-2.4, compensated)
+      --> character compressor (user, -8..-30 dB, 1.5-8:1; hidden make-up
+          cancelled, its own written)
+      --> master gain --> masterFade (the closer's, after the volume)
+      --> 9-band graphic EQ (60 Hz-12 kHz, +/-9 dB)   [last user-touchable stage]
+      --> FIXED IMC-style finisher (no parameters):
+          +0.7 dB low shelf @ 90 Hz, +1.2 dB high shelf @ 12 kHz,
+          VCA glue 2:1 @ -14 dB, knee 6, 30/150 ms (hidden make-up cancelled),
+          +1.2 dB make-up, STAGE_MK +9.3 dB (the one written output make-up),
+          DC-corrected asymmetric transformer (2x oversampled, even harmonics),
+          5 Hz DC blocker, 4x-oversampled soft clip over a +/-4 domain
+          (+12 dB of headroom to be soft in, knee .75), out .97
+      --> destination
+analysers, the spectrum and every recording tap sit post-IMC; the 25 per-channel
+meters tap the voices instead (section 10)
+```
+
+The finisher is modelled on portable instant-mastering boxes: always on, loudness without raised peaks. Its numbers were retuned once after listening (v1.161: the sub shelf 1.5 -> 0.7 dB, the clip to unity drive); the one written output make-up exists because every compressor in the chain has had its browser make-up cancelled, so the level the plan wants is stated once, at the end. On iOS-family devices the output also feeds a hidden media element so the audio survives the screen turning off.
+
+## 2.6 Where state lives
+
+1. **The registry** (`MUSIC_KNOWLEDGE`): what every style, producer and DJ is. Built once, read through a record's frozen recipe.
+2. **The record** (`tr`): the composed music, plus its recipe (`tr.music.recipe`, serialised by TC8) and its rules fingerprints. A record also collects runtime fields as it plays (`status`, `_earBias`, `_rs` -- the resampled performances).
+3. **The deck** (`decks[i]`): step pointer, the graph and its layers, the sample buffers bound to the record, its leases (`BAND_LEASE`), `cutBar`, the resting readout. Reset at `loadDeckBody`; the graph itself is parked, not rebuilt.
+4. **The night** (`state`): arc, crowd, phase, theme, walk, queue and transition flags, history, personas and producers, learned gain bias, tempo window, VARIANCE, FOREGROUND switches.
+5. **Persistent** (localStorage): favourites, the MIDI map, the resume snapshot (every 10 s), the set history (its own key since v1.406), the view mode and folds, music preferences.
+6. **The registers** the engine keeps about itself: `PERF` (scheduling), the sweeper's census (`audioReport`), the guards (`guardReport`), the caught failures (`hush` for the expected, by reason; `swallowed` for the rest, by place; `errorReport`), and the modes in force (`MODES`: ECO, LITE, RENDER, NESTED, BENCH; `modeReport`). A click on the SCHEDULER row prints them all.
+
+---
+
+# 3. Determinism and the identity system
+
+## 3.1 Seeds, streams and draws
+
+All composition randomness flows from `mulberry32(seed)`, and draw *order* is part of a record's identity: a new draw in the composer moves every later decision for the same seed. So the composer runs **forked streams**, each seeded from the record's seed by a constant of its own, wherever a subsystem's number of draws can vary with what it finds:
+
+- the **corpus** stream (`seed^0x57415601`) takes every pattern drawn from the sampled-loop tables, so a deployment without them composes the same record with different drums rather than a different record;
+- the **bass writer** (`seed^0x42415353`), which places notes in the holes the kick leaves and dodges it as it goes;
+- the **couplings** (`seed^0x434F5550`): the groove contract, the low tom, the stab answer, the per-stab velocities;
+- perc 2's per-record colour (`seed^0x50524332`), the key walk, the sketches, the live-jam roll (`seed^0x11FE`), the harmonic floor (`seed^0x4A11C0DE`), and the music layer's named streams (`musicRng(t,'segment-motion')`, `'sound-family'`, `'musical-concept'`, ...).
+
+Measured over 1,200 seeds composed with and without the corpus tables: before the forks, the voice patch, the groove, the harmony plan and the credit differed on 29-35% of records; all four are now identical, and what differs is the drum patterns and the four things computed from them. `tests/ax-stream-fingerprint.js` digests every field of 200 composed records and holds a baseline; when the composer is changed on purpose it goes red, the baseline moves, and its LOG says why (one line per version that moved it, since v1.411).
+
+**Runtime variation is seeded as well.** Per-bar mutations come from `mulberry32(seed XOR bar*2654435761)`, cached per bar; the ensemble cue of each 8-bar window from a stream keyed on the window. And the global `RND` -- which the DJ's own chance (gestures, transition moves, crowd asks, jams) draws from -- is re-seeded from the record and the step on every deck step, and `onBar` and `planCommission` run inside the step. Two nights started from the same first record therefore play the same first record identically, gestures and all; they diverge at the first commission, because a live commission composes in a timer and takes its seed from an unseeded draw. A render given `&seed=` is repeatable end to end.
+
+## 3.2 Track codes
+
+A record composed by this engine writes a **TC8** code: `TC8:` + base64url(JSON `{v:1, recipe:{spec, options, room}, sources, corpus}`) -- about 330 characters. It carries the whole recipe: the spec (seed, style by name, key, tempo, energy, producer and persona indices, a blend partner and weight, the interlude/quote/speech flags and the quoted motif), the music options, the room (which sample libraries were present), the sample picks by file name, and the corpus stamp. Replaying a TC8 code recomposes the record exactly, with the same samples.
+
+A record without a music recipe (replayed from an older code) writes **TC7**, thirteen fields: `seed36.style#.camelot.bpm.energy.persona#.mixB#.mixW.flags.corpus.motif.producer#.sketch`. TC1-TC6 still parse; a code from before a deliberate re-roll (TC5's archetype-first, v1.323) is recognised and named as such rather than silently replayed into something else.
+
+Because a code carries the corpus stamp, replaying it against different tables says so on every path that can do it -- the code box, favourites, set-history replay, a resumed night and an offline render.
+
+## 3.3 Where determinism ends
+
+The *material* is fixed by the recipe. What is not part of it: the DJ's choice of what to commission next (seeded from an unseeded draw live, from `&seed=` in a render), the user's controls, which sample library files exist on this machine (an empty library is a silent layer, never a stand-in), and the FOREGROUND switches -- the same code composes identically with them on or off and sounds different depending on them.
+
+---
+
+# 4. Track vs non-track attributes
+
+Everything musical is either **part of the record** (in the recipe, replayed exactly by its code) or **part of the night** (never serialised into a record).
+
+## 4.1 The record
+
+| Group | Attributes |
+|---|---|
+| Identity | the recipe: seed, style (+ blend partner and weight), key (+ `camelotOut` after a gear change), BPM, energy, producer, persona, the room and the sample picks, the corpus stamp; the generated credit and title; the rules fingerprints (`rules`, `music.rules`) |
+| Concept | the archetype (drawn first), the style contract in force, the section **purposes**, the **theme** (its motif, plan and develop move), the **phrase** across parts, the music layer's strategy and ending |
+| Patterns | kick (+ the broken cut), hats, open hats, clap, snare, handclap, perc 1-3, the low tom, the 909 ride; the bassline (+ its bar-B answer, its rule, its character `bassChar`, accents and slides); chord stabs and voicings; the pad; arp, lead, modular, music box, vocal lanes, drop riff, anthem; triplet grids, odd cycles; the published **field** |
+| Harmony | the plan (static, swing, breakdown shift, loop4, prog; lift, pedal), the gear-change bar, the scale, the chord quality, rootless voicing, the harmonic language |
+| Sound | per-voice patch draws (kick, hats, the bass compositor and the sub's character `subChar`, chord engine/mode/type and its per-record parameters, pad engine and register, perc modes), send levels, the deck's master-FX profile, the mastering topology, the low-end class (`lowEnd`), the producer DNA as applied |
+| Arrangement | sections with masks, energies, filter openness and purposes; bounds; prelude/interlude/closer flags; the floors' marks (`harmFloor`, `harmSecs`) |
+| Motion | the segment-motion plan (`music.motion`): per section the moves, their sizes, spans and curves, and the homecomings |
+| Enablers | every drawn per-record feature: riff, jam, live jam, wobble map, acid ride, filter ride, sub dive, drive build, skank, folk hooks, speech, modular patch, kit and kit mode, mfx ride, dub plan, consequential edits, gesture, and the rest |
+
+## 4.2 The night and the deck
+
+| Scope | Attributes | Lifetime |
+|---|---|---|
+| Deck runtime | step pointer, crossfade gain, the filter/isolator/trim states and every gesture layer, the drive stage, the sample buffers bound to the record, `cutBar`, leases, the resting readout, the cue of the current window | per record on the deck |
+| Transition | queued record, `inTransition`, blend length, transition move, slam / ride-down / double-drop flags, pre-match state, kick discipline | per handover |
+| Night | energy arc (auto or pinned), crowd and its peak, night phase, theme, style walk, chapter-jump timer, Camelot journey, persona and producer rotation and guest, the night's motif and its quote clock, interlude-spent flag, learned gain bias, floor requests, history, JAM, LOOP, VINYL, ECO, tempo window, VARIANCE, FOREGROUND | per night (resume snapshot) |
+| Persistent | favourites (codes), MIDI map, resume snapshot, set history, view and folds, preferences | across nights |
+| User surface | mixer faders, mutes and solo, master FX, GEQ, PUMP, JAM RATE, LIVE TRIM, master volume | until changed |
+
+Replaying a code in a different night produces the same *record* under different *treatment* -- different deck states, a different transition into it, a different crowd -- which is how a record behaves.
+
+---
+
+# 5. The Composer
+
+## 5.1 Pipeline
+
+```
+commission spec {style, camelot, bpm, energy, mix?, flags}
+  -> composeTrack: the recipe (registry -> ResolvedTrackRecipe, frozen; the blend;
+     the contract laid over a pure or dominated commission, >= .68)
+  -> composeTrackCore -> composeTrackRaw:
+       forked streams -> ARCHETYPE (first) -> enablers -> drums (ensemble phrase,
+       corpus, Euclid) -> bass (model first, then the line) -> chords, pad,
+       harmony plan, arp, lead, modular -> voice / patch draws -> low-end class
+       -> arrangement grammar -> gear change -> section purposes -> box melody,
+       drop riff, anthem, mantra -> voice budget -> auto-gain -> vox hook ->
+       the hold, accent and slide passes, no third on the downbeat -> theme,
+       phrase, filter plan, consequential edits, dub plan -> drone, breath,
+       granular -> HARMONIC FLOORS (the record, then every section)
+  -> applySketchPalette -> validateTrack (repairs, by shape)
+  -> developRecord (the music layer): strategy, ending, motif, producer DNA,
+     derived sound family, chord/pad separation, mastering plan, SEGMENT MOTION
+  -> the record
+```
+
+The invariant repairs run straight after the writers they constrain (the four-floor kick, the bassline's floor), not in a validator pass at the end; `validateTrack` finds every note lane by shape rather than from a list, strips non-finite events, clamps fields and records every repair on the record.
+
+## 5.2 Curation
+
+A commission is composed as **sketches**: four takes on one pinned palette, of which `composeSketched` keeps the best by the music layer's own score (identity, development, groove, ending, space, source, contrast, touch). With **RISK** on -- the default -- two more full compositions follow, and the strongest **groove contract** wins (answers + 2 x locks + .5 x fills + the push); on a tie the **judge** decides (`judgeTrack`: valid .35, realises the commission .3, belongs here .2, the arrangement .15, each in the style's own terms -- section 8.4). At VARIANCE above 100% the DJ sometimes keeps the candidate most *different* from what just played. (Until v1.460 the comparison crashed on 9 commissions in 12 when the first extra candidate lost, and the record shipped uncurated; `tests/bx-curation-runs.js`.)
+
+## 5.3 Rhythm
+
+Order everywhere: **an ensemble phrase -> the corpus -> Euclid.** On about half of the records that use the corpus (never the precise styles) the whole kit is drawn as one real multi-bar phrase (4, 2 or 1 bars) from the ensemble tables, kick-grammar filtered. Otherwise each lane draws from its family's tables:
+
+- **The WaivOps tables** (an offline pipeline over CC BY 4.0 loop datasets; section 12): six families -- tech, house, tr9, tr8, groove (Groove MIDI: ride, fills) and nrg (chord-stab rhythms) -- with per-step onset probabilities, top patterns with counts, ensemble phrases that keep their bar count, per-lane timing offsets and per-step velocity contours. A draw is a genuine top pattern 65% of the time and otherwise a real pattern with one or two steps moved (one added where onsets are likely, one removed where they are not), which reaches the long tail (about 1,700 distinct hat patterns rather than 32) while matching the corpus's hits per bar to within a per cent. Clap, snare and perc draws that land on the kick grid are rejected and repaired, because those stems were extracted with the kick bleeding into them. Each style lists its family preference (tr8 for the electro, IDM, 140 and dnb wing; tr9 for acid, hard, minimal and wizard techno, psytrance and rave hardcore; house for garage, amapiano, afro, chillwave, deep reggaeton and the house styles; groove for the organic ones; tech otherwise).
+- **Euclid**, always the fallback: E(k,16) by Bjorklund, k = 5-9 (+2 above energy 6, + the style's hat density, capped at 12), rotated; the record notes which lanes really came from the corpus.
+- **The kick** comes from the style's templates; the **broken cut** displaces only the fourth beat (with a straight bar A on alternate bars just over half the time). **Odd cycles** (14 or 10 steps) loop the rhythm section against the 16-step bar on drill n bass (always under its contract), IDM and braindance; **triplets** fire on gqom, jersey club, footwork and others; **free timing** (night bus) places hits at fixed per-record offsets; the **lurch** delays one or two kicks a bar 20-35 ms; the three percussion lanes run independent loop lengths (8-16) so they drift against the bar.
+
+## 5.4 The conversations
+
+The parts are written knowing about each other through one published structure, **the field**: the kick, a bass lane carrying velocity, the percussion, the chords, and a derived accent lane, as long as the bar. Percussion 2 is rewritten after the bass as its partner (the **groove contract**: ANSWER, FILL, LOCK, PUSH), and the bass answers back (notes that lock with it hit harder); a stab that collides with a bass onset steps aside to the nearest free sixteenth (not the riff, the skank or raster); the hats keep their pattern and move only their accents against the bass. Odd-cycle records sit these out.
+
+## 5.5 The bass
+
+- **The writer.** A first-order Markov walk over the scale, gated off the kick, now writes only 303 lines and odd cycles. Every other default line comes from a **rhythm skeleton** -- authored for five minimal and techno styles, derived from the style's declared density and character for the other 48 -- with survive and add odds. Nine **rules** replace the line on the styles that declare one (psylock, trance, dembow, roller, groove, motif, analord, ebm, log). The persona's motif quote, which once opened about half of all lines, has not fired since the skeletons covered every style (v1.428): it yields to a skeleton by design.
+- **The character.** Every style declares what its bass does (`BASS_CHAR`): root, monotone, root-fifth, octave, walking, rolling or answering (`rootPedal` is reserved, declared by no style). One table, read by every pass that shapes the line, so they cannot contradict each other: the **anchor licence** (a root on the downbeat for the root-centred characters, which the kick-gated candidates would otherwise forbid), the calm weighting (moved to the offbeat eighths, renormalised, capped near four notes a bar), the pitch pass, the sub's character pool, the hold pass (each note's length as a fraction of the gap to the next), the accents and the slides. A line never ships with fewer than three notes a bar (two for the sparse styles, scaled for odd cycles), and a step-0 note a third above the root is moved to the root.
+- **Articulation.** About a fifth of onsets carry an accent, which changes the timbre as well as the level (filter, envelope); slides (`BASS_GLIDE`) go only to the ten models that can glide, preferring the octave and the accented note. The 303 is an instrument: one mono voice per deck, accents that charge the next note, slides that retrigger nothing.
+- **The sub** reads one of four characters per record (deep, round, plucked, driven) weighted by the declared character -- a holding character never draws the plucked envelope -- and its sine sits at the lowest octave of the note at or above 40 Hz, never coloured; drive and brightness act on its harmonic layer, which stays on the written note.
+
+## 5.6 Harmony
+
+One harmonic plan feeds the bass, the chords, the pad and every melodic lane. Seven scales across the styles, 23 of them dorian, so chord pools are built from each style's own scale: a degree qualifies only if its triad is in the mode. The plain minor chord is voiced 9-b3-5 with the root left to the bass, read through the mode (the phrygian styles get their flat ninth); where the bass owns the root, 55% of eligible records voice the chords rootless, rooted again in any section where the bass rests. Fifteen styles go major: filter house and chillwave always, thirteen by their own odds.
+
+The plan is one chord by default (about 58% of records, 90% on the atmospheric wing) or exactly one device -- a two-chord swing, a breakdown shift (recognised by the section's role, not its name), the epic four-chord loop, a voice-led progression (jazz electronic always, braindance sometimes) -- with an optional phrase-end lift and a tonic pedal; on a progression the voicings are a voice-led chain. A style may declare its chord quality (deep minimal: minor only). The **gear change** lifts everything a semitone at the last peak (.07 x the style's appetite) and rewrites `camelotOut`; it never applies to rolling forms -- so filter house, which asks for it as strongly as any style, never draws one.
+
+**The harmonic floors.** A record with no melodic or harmonic part besides the bass gets its chord lane, in its style's own stab rhythm (v1.438). And since v1.460 every **section** of the body -- all but the intro, outro, prelude and interlude -- has a part in front of the pad: the chord lane or what rides its mask (arp, music box), the modular, a 303 or the lead-bass, the drop riff in a peak; a section with none of them plays its chord lane, and a record with no chord lane gets one from the same generator (`floorChords`). The pad does not count -- it is the bed. Measured over 312 records, body bars with a part in front went from 84.0% to 98.9%; what still rests is short and deliberate (CONTRAST's bare bar, the theme's withhold, a dub gap), and an exposure thins the harmony but never silences it.
+
+**Chord and pad are never one layer.** They may not share an engine or an engine family, and the pad is checked in register against what the renderer plays on every chord the plan can reach (`padApart`, re-run for a record the floor gave chords late) and dropped an octave if it would double two stab notes.
+
+## 5.7 Melody models and licensed wrongness
+
+FOLKMEL (an order-2 Markov table over two octaves of scale degrees, 156 contexts, trained offline on ~13,000 notes of Nottingham folk tunes, its cadence distribution measured: 80% tonic) feeds the lead hooks on 14 styles (.12 to .4) and the uplifting-trance anthem, whose form is A-A-B-C, the last phrase new and cadencing home, sung by slices of the record's own vocal. FOLKRUN (the reels, 94 contexts) gives about 35% of arps a running line. The music box carries the only licensed wrong notes: about 9% chromatic neighbours that resolve home by semitone within two steps, on braindance and at lower odds on IDM, drill n bass and hyperpop, with per-note error and a per-record sour offset.
+
+## 5.8 Arrangement
+
+**Sixteen grammars** decide the section plan and the lane masks: standard, rolling, punchy, epic, drop, strip, tool, song, trance, festival, progressive, raveprog, ambient, hyper, jersey, reggaeton. Some are deliberately flat (a minimal 909 strip record that rose to a drop would have failed at being itself), so the judge reads them on whether the lanes move. Every section has a **purpose** (frame, establish, expose, develop, strip, build, echo, return, addVoice) derived from the grammar's own masks, and the controls read it: the theme, the cue, the exposure, the motion. The **theme** is presented, developed, withheld and brought back in audible windows; the **phrase** writes a four-bar call and answer across three parts on some archetypes; the hypnotic wing gets at most two **consequential edits**. Per 8-bar window past bar 16 the band answers one **ensemble cue** (lift, drive, turn, strip, open, float, or rest), drawn from the pool of the section's purpose -- the old section and chord evolution lanes folded into it. **FOREGROUND** inverts the engine's manners: FOCUS (off by default) drops the harmony on alternate four-bar blocks, RISK keeps the stronger groove contract, CONTRAST puts a beat of silence before drops and a bare first bar into grooves. About a dozen gates can rest a lane the record has written, and the line under the pattern grid names whichever is resting one right now, in its own words.
+
+## 5.9 Segment motion
+
+A record also carries a plan of production moves (`musicBuildSectionMotion`): one move at 8-11 bars, two at 12-23, three at 24 and over, none in a frame or a strip. A move is one trajectory on one lane, from **nineteen kinds**: the whole-groove filter (everything above the floor filtered together, closing in a groove down to about 1 kHz and singing, opening through the build into the drop), the chord, pad and bass filters (on a keyboard the move is its tone; on a sub, its harmonic layer), the chords' space (a distance move: the echo, its ring and its return, the hall, and the stab stepping back), the chord, pad, arp, hat and percussion levels, the hats' decay, the percussion's tone and space, the kick's click, the drum lowpass, the vocal's space and the dub return.
+
+The rules: the musical lanes first (a section's first move goes to chords, pad, arp, bass or vocal where it can, later ones four times in five); a producer's preference order within each group, the style's on top; a peak or a build only rises, and a 16-bar peak gets at least two moves; no two moves in a section share a lane, and a presenting section never moves the idea's own lane; every move is a phrase of 8 or 16 bars against an edge of its section (a build's moves end at its last bar); a returning section brings every moved part home over 8 bars. **Since v1.460 the moves are much larger** -- the filters at least an octave and up to x3.2 either way, the spaces x1.9 to x3.2, the groove filter at least x2.6 and closing to a tenth, a level down to -14 dB, the drums half as far again inside bounds that keep a hat a hat (4.5-14 kHz) -- and **a move goes where it can**: from its ceiling down, from its floor up (the groove filter, whose home is its ceiling, had moved by its minimum in 53% of its moves). A level's way up stops at +4.7 dB, the headroom before the lane's guard, and the chord lane's level, dub return and echo share that headroom (`ceilOf`) so moves carried between sections cannot stack into it. Medians over 300 records: the groove filter 0.68 -> 3.0 octaves, the filters 1.3 -> 1.6, the spaces 0.9-1.3 -> 1.1-1.5. The plan is written at composition, so a replay and a render make the same moves; the arrangement view draws it, one row per kind.
+
+## 5.10 Validation, gain, credits
+
+Repairs are recorded on the record and surfaced in the log; four-floor kicks are 0/4/8/12 unless the broken cut licenses the fourth beat; the bass stays off the downbeat unless its character's anchor licence puts a root there; open hats stay two steps apart. **Auto-gain** estimates loudness from note density and layers (computed before the floors add chords) and writes a trim (.75-1.15), which the ears correct live (section 9.4). **Credits** are generated per seed in six alias formats, so the crate reads like a label roster and a code reproduces its credit.
+
+---
+
+# 6. The style atlas
+
+Fifty-three profiles sit on a bidirectional adjacency graph (a profile lists its outgoing edges; the reverse ones are added). A style is four things in the registry: a **profile** (the variation space: tempo band, swing window, kick templates, densities, pools of bass models and chord engines, a scale, per-lane odds, an arrangement grammar, its neighbours, and the named mechanisms it owns -- the enablers); a **contract** on 42 of them (a label, MUST and AVOID rules, and `contract.hard`, values laid over the profile on a pure commission or a blend the style dominates at .68 or more; the eleven without one -- IDM, ambient techno, afro house, rave hardcore, hypnagogic, wizard, gqom, rubber techno, downtempo, bass pop, electronica -- are honestly weaker and drift further from themselves); a **composition** row (the strategies, phrase length, touch and break mode the music layer may use); and **motion** and **appetite** rows (which production moves it reaches for first, and how much it wants the broken kick, the interlude, the low tom, the pad, the modular, the FX depth, the gear change, the turnaround). 101 **archetypes** on 43 styles say what shape a record takes and are drawn first. The bass character (`BASS_CHAR`) is declared per style too.
+
+About half of all commissions sit **between** two adjacent styles: numeric fields lerp; the chord type, mode, engine and stab pools are picked whole from either parent; the kick, the four-floor flag, the bass pool, the scale, the energy cap and the grammar follow the dominant side. After composition the **producer's DNA** pulls a record's drum envelopes, chord filter, sends, saturation and tilt about 80% of the way toward the producer (the bass about half), so the sound figures below are starting points. The system reference carries a table of all 53 profiles generated from the engine; what follows is each style's basis and the mechanisms that make it itself. "Notes" is what it does to composition, "Sound" the renderer and mix, "DJ" what it imposes on the set.
+
+## 6.1 The techno core
+
+- **dub techno** (Basic Channel / Rhythm & Sound) -- 118-124, 4/4, aeolian. Notes: chords voiced -5 semitones, about 90% single-chord with a tonic pedal; the **SKANK** (60%: chords on the offbeat eighths at whisper velocity, breathing on a 16-bar filter cycle); a **dub plan** on every record (throws into the delay, gaps where the return carries the bar); dub stabs as the chord source under its contract. Sound: vinyl 95%, deep sends (FX weight 2.2), throws .65; the motion leads with the dub return. DJ: a rolling form -- shallow transitions.
+- **deep minimal** (Klockworks / Dettmann lineage) -- 121-125, 4/4, dorian. Notes: restrained optional voices, **minor chords only** (its plan never borrows a major chord, v1.438), throws .12; the motion leads with the groove filter. Sound: dark tilt, modest sends. The set's default opener.
+- **tech house** (contemporary tool house) -- 124-129. Notes: phrase edits and the bounce contour always, percussion density 2. DJ: loop roll .25. Twelve neighbours (IDM has the most, seventeen).
+- **minimal 909** (Hawtin / Plastikman, Concept 1) -- 128-133. Notes: the **strip** form (one element enters or leaves per 8-bar phrase; a kick-pulled "dub" phrase 70% of the time), voice budget 4, the 909 ride always, click percussion, **echo throws** (.4: a clap or rim thrown into a fresh long-feedback ping-pong every 8 or 16 bars -- the drama that replaces breakdowns); no 303 under its contract (sub, sub, moog). Since v1.460 every phrase of its body carries the chord stab (minimal 909 and raster are the styles the sections' floor changes most).
+- **wizard techno** (Jeff Mills, The Wizard) -- 132-140. Notes: **THE RIFF** (a 4-7 hit stab loop never skipped by any mutation), cluster voicings, the **909 jam** (per-bar hand-played hat mutations). Sound: strings, driven kick, rumble cap 5%. DJ: blends capped at 8 bars whenever it is on either deck, its own transition table (the **WIZARD CUT** .40), rewind odds x3, gesture odds x2 -- the style rewires the DJ, not just the record.
+- **hypnotic techno** (Donato Dozzy / Rrose) -- 128-132. Notes: **REICH PHASING** (a second percussion copy, panned opposite, drifting a sixteenth every 4 bars: 40-56-bar cycles on about two thirds of records), a drone bed (always under its contract), chord cloud 20%; a pace of 16 bars and at most two consequential edits a record.
+- **hypnagogic techno** (Jon Hopkins) -- 118-124. Notes: the motif lead-bass with its bar-B answer; sus2/sus4 voicings. Sound: **mfxRide** (drive, bit depth and squash follow the section curve), the lurch, the root drone, breath swells, felt piano.
+- **ambient techno** (B12 / ART) -- 118-122, eCap 6. Notes: no 909 guests, chord cloud 35%, breath 50%. Sound: the atmospheric wing (below). DJ: one of the seven closing styles (`closingPlan` picks the one whose band sits nearest the set's tempo).
+- **hard techno** (contemporary warehouse) -- 144-150. Notes: the riff borrowed 25%, the EBM hammer 20%, the ride and mfxRide always and the tool form under its contract. Sound: rumble cap 6.5%, driven kick. DJ: drive build 20% (four bars of overdrive instead of a riser, snapped clean on the drop).
+- **rubber techno** (Blawan) -- 130-138. Notes: **rubber FM toms** carry the groove where the bassline would be; bass density .6. Sound: driven kick, throws .3, mfxRide 15%.
+- **big room techno** (Carl Cox) -- 130-136. Notes: the **third deck** (an 8-bar shaker/timbale tool faded over peak grooves), phrase edits .35, a rare major pivot (.05). The latin percussion, hype vocals and loop roll it once had are gone. Sound: rumble cap 5.5%.
+- **acid** (Phuture / Hardfloor) -- 126-132. Notes: **always a 303**, bass density 1.6 and the melodic **analord** rule .58 under its contract; the contract's chord odds are .28, but the floors give most records a chord lane. Sound: **ACID RIDE** (resonance and cutoff climb through every section and reset); the motion leads with the bass filter.
+- **raster** (Alva Noto / raster-noton) -- 108-120. Notes: **PRECISION** as identity (swing, push, jitter, ghosts and fills all zero), the microsound kit (exact-frequency sine bleeps, flat noise bursts), budget 4. Sound: near-zero reverb, vinyl 2%. The sections' floor gives it a sparse felt stab (its contract's engine) in most phrases.
+
+## 6.2 The machine wing
+
+- **detroit electro** (Drexciya) -- 122-130, broken. Notes: octave bass, the **sour** detune always (the haunted chorus), vocoder .28, folk hook .2. Precise timing.
+- **robot pop** (Kraftwerk) -- 112-120. Notes: the **VOCODER** (an 8-band channel vocoder in native nodes singing a 4-6 note melody in alternating 8-bar windows), radio vox .35, arp .38; precise timing (swing zero).
+- **EBM** (Nitzer Ebb / DAF) -- 118-126. Notes: the **accent-sequenced bass** (one root hammered in sixteenths, the velocity pattern IS the composition), vocals forced in under its contract. Sound: metal and click percussion, driven kick, tight snare, mfxRide .3. Precise timing.
+- **dark electro** (Gesaffelstein) -- 106-118. Notes: the motif lead-bass with portamento, orchestral string stabs, cluster voicings, the hammer .42, folk hook .12. Sound: driven kick, mfxRide always.
+- **electro breaks** (Chemical Brothers / Fatboy Slim) -- 124-132, broken. Notes: the breaks crate played nearly straight, edits .55; **never a 303**. DJ: loop roll .2.
+- **IDM** (Autechre / early Warp) -- 128-135, poly .8, phrygian. Notes: micro-chopped breaks, melt 25%, the wrong-note music box 20%, odd cycles 15%, folk hook 25%. Sound: crush 80%. The most connected style on the graph.
+- **braindance** (Aphex Twin) -- 100-126, mixolydian. Notes: licensed **wrongness** (the music box's chromatic neighbours resolving home by semitone; a per-record sour offset to +/-22 cents), the **MELT** chop (break slices repitched per bar), the analord 303 rule, a voice-led progression at times (the "Flim" chords), odd cycles .28 and the punchy form under its contract.
+- **drill n bass** (Squarepusher) -- 164-176. Notes: **ODD CYCLES** always under its contract (kick, snare and bass on a shared 14- or 10-step loop over 4/4), drill-chopped breaks with retrigger stutters, a bass guitar and the reese in the pool, wrong notes .28.
+- **the modular lane** (Colin Benders -- an enabler, not a style): 15% x each style's modular appetite on fifteen styles (IDM about 24%, the dub, ambient and dnb end about 9%; never robot pop, EBM, dark electro, braindance or drill n bass). A generated west-coast patch -- an inharmonic core struck through a low-pass gate, sequenced by a **Turing-machine register** that flips one bit or re-pitches one step per bar, often with a second, cross-clocked register. JAM mode (the infinity button) is its set-level twin: commissioning stops and the arrangement dissolves into a live mask random-walking every 8 bars.
+
+## 6.3 The house wing
+
+- **filter house** (Daft Punk / French touch) -- 120-126. Notes: a major home (with chillwave, the two styles that are major by declaration; thirteen more pivot by their own odds), dusty-loop and organ stabs, the **FLIP** .55 (a slice of the record's own ambience as a melodic loop); resampled chords on every record. Sound: the **FILTER RIDE** always (the deck lowpass walks an 8-bar arc to about 1.9 kHz and back), pump .24. DJ: loop roll .2.
+- **micro house** (Traumer) -- 126-129. Notes: the **groove** bass rule (a rolling whispered line with legato glides), micro ghosts, vocal micro-cuts, the bounce, 4-bar phrasing with the answering bar B, and phrase edits on the records whose strategy keeps them (about 57%). eCap 7.
+- **rominimal** (Villalobos / [a:rpia:r]) -- 124-128. Notes: **length as a parameter** (every record 2.5x long, 320 bars), the **percussion orchestra** (two or three extra polymetric voices on 9/11/13/15-step loops), micro house's ghosts, bounce and edits, throws .3.
+- **soul house** (Moodymann / KDJ) -- 115-122. Notes: the **dusty-loop** engine (one wow per chord, a coarse word length, the record's hiss and an abrupt loop-cut tail), **MPC lazy swing** (snares and claps 10-22 ms late), the flip always, vocal chops on about three records in four.
+- **lo-fi house** (the degraded-machine school) -- 118-124. Notes/Sound: **DEGRADE** -- crush .5-.75, hiss, seasick flutter, a dark tilt and a wider chord detune (both pulled toward the producer afterwards: the tilt ends near -0.7 dB on average), sour .2.
+- **jazz electronic** (Floating Points) -- 108-120. Notes: **always a voice-led progression** (3-4 chords per 4-bar phrase, 9ths and 11ths), the groove rule on bass guitar, swing 14-24 ms, arp .28, folk hook .28.
+- **afro house** (Black Coffee lineage) -- 118-124. Notes: featured hand percussion, the log drum in the pool, the mantra (about half of records, its chant-led archetype forcing it), drone 25%, triplets 20%.
+- **amapiano** (SA school) -- 110-116. Notes: **the log drum IS the low end** (melodic bursts), m9/m11 voicings, the lazy drag .65, percussion density 3 under its contract. Rolling form.
+- **uk garage** (Todd Edwards / MJ Cole) -- 128-134, broken, swing 18-28 ms. Notes: the record's own vocal chopped into a pitched riff (always under its contract), shuffle-chopped breaks, drag .38, bounce .5.
+- **bassline** (DJ Q / Niche) -- 138-142, 4/4. Notes: the **WUB** (a saw layer through two vowel formants morphing in opposition at beat divisions over a sub), the wobble map and the bounce always. DJ: loop roll .25.
+- **jersey club** (UNIIQU3) -- 136-142. Notes: the five-kick cell, bed-squeak vocal chops always, its own triplet grid, hype .65.
+- **footwork** (DJ Rashad / RP Boo) -- 158-164. Notes: chopped-vocal pressure, triplet rolls always, tumbling tom chatter, percussion density 3.
+- **gqom** (DJ Lag) -- 124-128. Notes: **TRIPLETS** (12-slot patterns as beat/3 offsets under a duple kick anchor), cavernous emptiness (chords .25, bass density .5), chant chops 70%, mantra 20%, dark drone 30%.
+- **deep reggaeton** (DJ Python) -- 94-104, eCap 6. Notes: the **DEMBOW** cell (the snare on one of three displaced-tresillo patterns) under a 4/4 kick, dreamy pads, glide bass, vocal debris, folk hook .15.
+
+## 6.4 The epic / rave wing
+
+- **trance** (the darker mid-90s school) -- 134-140. Notes: its own 176-bar trance form, the trance gate .55, folk hook 20%, no 303 (moog x3, sub). Explicitly not the anthem style.
+- **uplifting trance** (Tiesto, around ISOS) -- 136-140, pump .16. Notes: **THE ANTHEM** (a 16-bar A-A-B-C melody from the folk model, sung by slices of the record's own vocal -- the supersaw is gone), the **EDM BUILD** (a 7.5-bar riser, an accelerating snare roll, a progressive highpass, then **THE GAP**: one beat of silence before the drop), breakdown piano.
+- **progressive house** (Eric Prydz) -- 122-128. Notes: the **TRANCE GATE** (a 16-step gate pumping the whole chord group to a .08-.2 floor), the long form .25, clean (crush .04); its own progressive grammar (160-400 bars).
+- **progressive rave** (Underworld) -- 126-132. Notes: the **VOCAL MANTRA** (a spoken slice looping as an instrument in alternating 16-bar windows), 90s arps .68, breath 30%, folk hook .2; the raveprog form.
+- **festival EDM** (Martin Garrix) -- 126-130, pump .2. Notes: the **UNISON DROP RIFF** (kick and a dry five-saw stab lead hammer one 2-bar pattern at the drop while the bassline stands down; peaks breathe in 8-bar riff and melodic halves; the build teaches the riff on tuned toms), hype vocals always; the festival form.
+- **rave hardcore** (92 hardcore / early Prodigy) -- 138-146. Notes: breaks rolled under a four-floor kick, the alpha-Juno **HOOVER** and M1 piano stabs, pitched-up chops, the unison riff borrowed 30%.
+- **psytrance** (Goa / psy) -- 142-148, phrygian dominant. Notes: the **psylock** gallop (a pluck on every off-beat sixteenth), zap and burst percussion, arp .58, phasing .15; precise timing.
+- **dubstep 140** (DMZ / Mala) -- 138-142, halftime. Notes: reese and wub, the **WOBBLE MAP** always (a seeded per-bar LFO-rate pattern: the bass talks in sentences), a lone snare on 8.
+- **drum & bass** (the roller tradition) -- 170-175, halftime. Notes: the roller bass rule (two long reese notes a bar), a cracky snare with ghosts, real sliced breaks, the **SUB DIVE** .72 under its contract (an octave-falling sine under every drop); the drop form.
+
+## 6.5 The home-listening wing
+
+- **chillwave** (Tycho) -- 96-104, lydian, major by declaration. Notes: a fingered bass guitar on the groove rule, the **plucked string** engine (chords strummed 35 ms apart), maj7/add9 voicings, the organic kit, folk hook 40%, the song form and vinyl always under its contract. Sound: tape flutter always.
+- **downtempo** (Boards of Canada) -- 86-94, boom-bap grid. Notes: **TAPE WARBLE** as aesthetic, radio vox (a 1.2 kHz band), sour .4 -- BoC IS detune -- major odds .6 over mixolydian, flip 40%, folk hook 35%.
+- **electronica** (Moderat) -- 118-124. Notes: **SONG FORM** (verse/chorus x3/middle 8; the vocal hook only in choruses, which land like peaks), strings and felt, breath 30%, folk hook 35%.
+- **organic beats** (Bonobo) -- 102-112. Notes: **THE FLIP** (a tonal slice of the record's own ambience, pitch-detected, tuned to the key and looped as an ostinato), brushed kit, hand percussion, triplets 15%, folk hook 35%.
+- **emotive breaks** (Bicep) -- 128-132. Notes: the **VOX HOOK SEQUENCER** (one vocal slice repitched into a recurring 4-6 note topline), wide detuned pads over breaks, the trance gate .45 under its contract (the "Glue" pads), breath 40%, folk hook 35%.
+- **night bus** (Burial) -- 134-140, 2-step, eCap 5. Notes: **FREE TIMING** (hits placed at fixed per-record offsets -- the same limp every bar), **ghost vocals** (pitched wordless slices as the melody, drowned in the hall), crackle promoted to an instrument, dark drone .42.
+- **pop ambient** (GAS / Wolfgang Voigt) -- 96-116, eCap 4, **beatless**. Notes: the **CHORD CLOUD** (overlapping pad-mode swells, about 2.4 bars long every 4, harmony as fog), no snares, no claps, the deepest percussion space (FX weight 2.4); the ambient form; its re-entry after an interlude arrives on percussion, bass and chords, never a kick.
+- **hyperpop** (SOPHIE) -- 135-152. Notes: **LATEX** voices (elastic FM pops bending an octave in 30 ms), a squelching portamento square bass, chops always (forced under its contract), major odds .65, wrong notes .18; the hyper form (48 bars).
+- **bass pop** (Jamie xx) -- 120-126. Notes: the **steel pan** takes the arp (90%), party chops 70%, island bounce 40% plus lazy 25%, folk hook 35%.
+
+## 6.6 Declarations that cut across the atlas
+
+- **The atmospheric wing** (dub techno, ambient techno, pop ambient) holds its harmony static about 90% of the time with a tonic pedal, and declares its bass: the ladder colour only (`bassColor`), the saw wave only (`bassWave`), and the filter ride at 40% of its usual depth (`bassRide`), so a held note drifts rather than wahs (v1.441-v1.442).
+- **Bass characters**: monotone (dub, deep minimal, ambient, minimal 909, hypnotic, rominimal, rubber, raster); root (acid, hard, wizard, big room, night bus, gqom, pop ambient, EBM, festival); walking (downtempo, jazz, soul house, organic beats); octave (electro breaks, detroit, dubstep, dnb, footwork, rave hardcore, dark electro, drill, hyperpop, bassline, jersey, bass pop); answering (uk garage); rolling (trance, psytrance, uplifting); root-fifth for the other sixteen.
+- **Percussion modes** each style asks of perc 2 and perc 3 all exist in those voices (v1.457: psytrance, jersey club and hyperpop had asked perc 3 for perc 2's modes and played its wood).
+- **Precise timing** (no swing, push, jitter, ghosts or fills) on raster, detroit electro, robot pop, EBM and psytrance.
+- **Motion preferences** on seventeen styles lead their records' segment motion (dub techno the dub return, acid the bass filter, the minimal and house wing the groove filter, raster the chord filter), with a depth of their own (raster .72 ... acid 1.2); the others follow the producer.
+
+---
+
+# 7. The Renderer: from symbols to sound
+
+## 7.1 The rendering model
+
+There is no sequencer object and no per-record audio pipeline. For every scheduled sixteenth the lanes call instrument functions (`playKick`, `playBass`, `playChord`, ...) that build a small node graph -- oscillators, envelopes, a filter or two, a panner -- schedule its `AudioParam`s, start and stop it, and leave it. A kick is seven nodes (nine driven), a hat four or five, an ensemble stab about seventeen per chord note plus about fifteen shared. Long-lived graph elements are only the deck lanes, the sends, the deck's master FX and the master chain.
+
+- **Sample-accurate timing for free**: every event is scheduled on the audio clock ahead of time; JavaScript jitter never reaches the ear.
+- **All musical automation is AudioParam automation** -- filter rides, drive builds, gear changes, kick discipline, blends, the segment motion -- which is why the system survives offline rendering unchanged.
+- **Curves cannot be automated; gains can.** Every saturator is a fixed curve with gains around it, and a parked stage (the drive) is reached by gains and plugged in by a gate only while it can be heard.
+- **The graph is swept by hand** (v1.370). When a source ends the browser cuts only the source; its envelope, filter and panner stay in the bus, pulled every render quantum, until the garbage collector takes them -- which a running set never gives it reason to do. The sweeper takes every chain out of the graph when its last source has ended and puts it back if a later hit connects into it.
+- **Metering and the mixer.** Each voice's output passes a named tap (`tap(g,"hat")`) that feeds its channel's meter; the mixer's level (`lvl()`, which applies the mutes and the solo) is read when a note is spawned, so a fader moves future notes and never clicks. The level plan's calibration multiplies after the voice (`calNode` on the percussion, after the model on the bass), so how hard a note is struck still shapes its tone.
+
+## 7.2 The instruments (a fixed world)
+
+- **Drums.** A pitch-dropping sine kick with a click and a sub layer, tuned to the producer's range (130-180 Hz), driven on the hard styles; the **rumble** (a deeper copy of each kick through a dark convolution IR, distorted, band-limited to 30-120 Hz and ducked by the dry kick so it swells between hits; capped at 4.5% of full scale, wizard 5%, big room 5.5%, hard techno 6.5%); noise hats with a true 909 choke and four stereo seats, every burst drawn from a bank of eight noise buffers; a three-burst clap; the 909 snare (twin detuned shells and snappy noise, six characters -- classic, crack, tight, fat, noisy, brush -- four of them drawn at random, the others style-declared); the 909 handclap (which steps off the kick); a low tom tuned to the record's root and placed where the field is emptiest; a 909 ride; the sampled kit (section 7.4).
+- **Percussion.** Perc 1 is percussive rather than tonal (per hit its pitch knocks down a few per cent, its bandpass and decay move, a short noise stick sits above the body). Perc 2 has six modes, played rather than repeated -- a 909-style rimshot, an 808 cowbell tuned to the root or fifth, a shaker with a second grain on the back-swing, click, bleep, latex -- and perc 3 six more (conga, wood, timbale, rubber, burst, zap); every hit varies a little in pitch, tone, length and level, reproducibly. Every mode a style asks for exists in its voice (`tests/bs-every-asked-mode-exists.js`).
+- **Twelve bass models**, drawn from a pool that is a hard style rule: **sub** (four characters, its sine never coloured), moog (a ladder over detuned saws), **303** (one mono voice per deck), reese (three wide saws churning in a 24 dB ladder, wobbling at beat divisions), psy (the 100 ms blip), log (the amapiano log drum), m1 (house organ bass), wub (a saw through two vowel formants morphing in opposition), glide (a mono line whose notes slide over ~70 ms), bassgtr (fingered, with thump and slides), motif (a folded lead-bass whose fold depth drifts over minutes), latex (elastic FM). The ladder family passes the **patch compositor** (seeded waveform, drive, ladder or bandpass colour, sub blend), so two acid records never share one 303. Eleven write their envelope as a fraction of the note, so they follow tempo and note length; the log and the psy blip are absolute on purpose. The synth models carry a sine an octave under, floored at 40 Hz.
+- **Ten chord engines**: an analog ensemble (a centre voice the ear locks onto, detuned saws around it, onset jitter and drift, the string machine's three-line chorus); FM rhodes (struck and decaying at a rate its pitch sets, barking on the loud hits only, a free-running stereo tremolo drawn per record); a tonewheel organ (a drawbar registration per record, percussion, a Leslie that keeps turning, a tube drive after which its level is set); a rendered piano (each note computed once: two strings a cent apart, stretched overtones, a hammer); the alpha-Juno hoover; a felt piano; strings with the ensemble chorus and a bow that brightens as it bites; the Karplus-Strong plucked string (rendered per note); the dusty loop (one wow for the whole chord, a coarse word length, the sample's hiss); the dub stab whose filter talks. And two **pad-only** voices: **warm** (an analog bed) and **air** (a wordless choir through a drifting vowel). Four playing modes -- stab, pluck, pad, skank -- with the hold of each in one named table (`chdHold`); a struck instrument in the pad mode is held like a keyboard chord, not swelled; under a playing bass the chords drop their sub-octave (the organ its 16'); the strike brightens the tone as well as raising the level; a tone move only brightens. Every engine is at one loudness, measured (section 7.5).
+- **Melodic voices**: a glass FM lead (two operators: a tine, not a synth lead); the arp (one or two oscillators, a lowpass, bandpass or highpass, a rest mask, accents, ratchets, an octave lift; steel-pan barrel partials on bass pop); the music box; the 8-band vocoder; tuned toms; the festival stab lead; the modular voice (section 6.2). The supersaw was deleted in v1.295, when the anthem had become a sung one.
+- **Vocal lanes** (sample-based): chops, the melodic hook, the mantra, ghost wisps, the vocoder's modulator, the sung anthem, micro-cuts, and the speech sections.
+
+## 7.3 Routing
+
+Only the kick, the breaks, the crash and the 808 go straight to the deck's dry bus; every other drum -- open hats included -- passes the percussion bus and its lowpass, which is what the whole-groove filter rides. Bass, chords, pad, the hall return, arp, modular and rumble ride the pump; chords, pad, arp and modular reach it through lane buses of their own. Sends are per record (the chord delay and hall, the pad's ping-pong and hall feed, the percussion room and slap), so the same instruments sit in a different room every record.
+
+## 7.4 Samples
+
+Six optional libraries -- `samples/ambience/`, `vox/`, `spoken/`, `speech/`, `breaks/`, `kits/` -- load lazily (the manifest at start, then one file fetched and decoded per pick) into caches with byte caps, in-flight de-duplication and least-recently-used eviction, smaller under LITE. **Empty folders mean silent layers**; never a synthesis stand-in. Every ambience bed has its loop seam baked away at decode; a layer waits on its library rather than a clock (`libWhen`: each library settles once, `libDone`, and tells whoever is waiting). Live picks deal from shuffle bags so a night covers a library before repeating -- but a record composed by this engine binds its sources from its seed (`musicBindSources`) and names them in its code, so a developed record draws from the bag and keeps the seeded pick instead. `analyzeSample` finds onsets and pitched slices on breaks and vocals; breaks are folded to the record's tempo and play whole bars or transient-aligned fragments; kit one-shots are peak-normalised into per-role loudness targets, every role choked to one voice; sampled 808s are tuned by autocorrelation.
+
+**The resampled chord performance.** Some archetypes render the chord part through its chain once, two bars of it, and play it as a sample, transposed -- which is what a record does (7% of records with a chord lane; the dub, filter, lo-fi and soul house, organic, chillwave and pop ambient styles). It loops in sync or is sliced per stab; a slice is choked by the next stab, as on a sampler. v1.461 fixed two defects that ran these lanes 5-11 dB over the same records played live and into their guard: the render's drive took no 1/3 trim in front of its +/-3-domain curve (three times the drive it named, +14 dB at small signals), and playback applied the stab's velocity again over a performance rendered at its velocities. It is calibrated like any engine now (`RS_CAL`). A derived reverse riser before a peak reads the same performance backwards.
+
+## 7.5 The level plan
+
+`LEVEL_PLAN` states the level each lane's voices deliver -- measured as momentary loudness where the voice leaves its own chain, before the lane's dynamics and its fader, at the reference velocity .7, within 1.5 dB: the chord lane -20.0 LK (its reference the saw ensemble; the hoover and the plucked string half a decibel and a decibel under, on purpose), the pad -19.9 (the warm pad), the bass -13.0 (the sub; the log drum and the psy blip exempt), and the three percussion voices at the closed hat (-35.8 LK, measured), so the faders as voiced set the balance (perc 2 a little under the voice it answers, all of them under the hats). `LEVEL_CAL` holds one number per variant that brings it there, applied after the voice so velocity still shapes the tone; `RS_CAL` is the number for the resampled performance. `tests/sound/se-level-plan.js` measures every variant the records draw with the level lab (`tools/lib/levels.js`) and reads the targets from the engine, so the plan cannot drift from the instruments without a test saying so; it also holds that no voice peaks over full scale at the reference velocity, that a tone move never drives an engine harder, and that a lane guard is a backstop. Every compressor is honest under the plan: the browser's hidden make-up is cancelled everywhere (`trueUp`) and the gain each stage needs is written.
+
+---
+
+# 8. The DJ
+
+## 8.1 Who plays, and who made the record
+
+A **persona** is the DJ in the booth: a hands profile `{blend, gest, jam, rewind}` and a habit. Three residents rotate every 3-5 records -- UNIT MIRA (balanced: 1, 1, 1, 1), KASKO (cuts short and works the mixer: .6, 1.7, 1.5, 1.8), VELDT (long patient blends, barely touches: 1.5, .55, .8, .4) -- and 15% of handovers bring a one-night guest with a generated name and a random hands vector (blend .6-1.6, gestures .5-1.9, jams .6-1.8, rewinds .4-2.0).
+
+A **producer** made the record, and since v1.323 that is a cause, not a credit: the producer index is in the code. Five producers -- MIRA, KASKO, VELDT, ORRIN, TESSA -- rotate on their own every 6-10 records and carry the sound: the kit and kick range (MIRA 140-168 Hz, KASKO 152-180, VELDT 130-152), a motif bank, saturation and tilt, a chord-engine leaning, drum envelopes, low-end behaviour, keyboard filtering and space, stereo habits, small percussion timing offsets, repetition and editing preferences (how readily the idea is withheld, what is exposed, the recurring treatment), a mastering philosophy and an order of production moves. After composition the producer's DNA pulls the record's sound most of the way toward the producer.
+
+## 8.2 How a set is generated
+
+Four processes multiply into the programme; none locks the others.
+
+1. **The energy arc**: `round(5.5 + 2.4 sin(min/4.5) + 1.2 sin(min/1.7+2) + phase lean)`, with variance scaling its amplitude and speed, clamped 3-9 -- or the user's pin. The phase lean is doors -1, building 0, peak +1.2, afterhours -0.7, sunrise -1.8. The crowd's +/-1 applies after the clamp.
+2. **The crowd**: a simulated floor of 15 to 99 drifting 5% a bar toward `40 + 5 x section energy` (+6 at a peak, -4 in a breakdown), spiked by events (a drop +4, a rewind +8, a slam +7, a double drop +10, a chapter jump +5, an acapella +4, an energy lift +3, a journey's arrival +2), the pulses halving each bar. Under 42 it eases the arc down one, over 88 it pushes one up; at least ten minutes apart, a flat floor (under 44) asks for something harder and an ecstatic one (over 86) for more of the same, and the DJ honours 60% of them.
+3. **The night**: five phases -- doors (0-40 min), building (40-90), peak (90-150), afterhours (150-210), sunrise (210-240) -- that long nights walk in 200-minute cycles; they lean the walk 3:1 toward the hour's pool, steer out the styles the hour left behind and aim chapter jumps into it. Seven **themes** confine a night to a subgraph: warehouse (9 styles), rave (13), and the phase pools doors (17), building (20), peak (24), afterhours (18), sunrise (16). Requests beat everything.
+4. **The style walk**, per commission: the request queue; a pending steer; a floor request (60%); a chapter jump to a non-adjacent style about every 30 minutes (bridge-worthy); stay (50% inside the hour's pool, 30% outside it); an in-phase neighbour (75%); a steer into the phase pool (45%); otherwise a neighbour within +/-1.8 of the arc's energy. `walkOk` keeps the theme, stands a style down for 20 minutes after three failures to compose, and keeps vocal-led styles out of a room with no vocal library.
+
+## 8.3 Key and tempo
+
+Keys move one Camelot step at a time (+1 half the time, -1 a quarter, the same key a quarter), with a 15% +2 lift at energy 7 or more, and with p=.10 per commission after four records a **journey** -- a planned 3-4 hop route in one direction, announced, walked one hop per commission. A gear change rotates the wheel +7 from inside a record. Tempo moves toward the incoming style's band by at most 3 BPM per handover (6 across a chapter jump), with a +/-2 BPM drift inside it, within 84-176; where the band is another world (126 into drum and bass), the DJ commissions inside the band and lets a slam carry the jump. A user tempo window intersects every style band and the walk.
+
+## 8.4 Commissioning
+
+The DJ commissions when the playing record has the longest blend it could draw plus eight bars left -- `remaining <= blendCapFor(outgoing) + 8`, which is 40 bars under MIRA's hands, 27 under KASKO's, 56 under VELDT's and 16 out of wizard techno -- provided nothing is queued or composing, no transition is running, and the deck is not a radio edit or the bench. `planCommission` returns a spec, so a failed composition is retried as the same commission three times before the style is stood down, out loud. The record is composed as sketches and curated (section 5.2); the judge's three questions are each asked in the style's own terms: is it **valid** (the style's own rules, the energy cap, the band, nothing repaired), does it **realise** the commission (energy, key and tempo, and the identity mechanisms weighted by the odds the profile declares them at), does it **belong** here (Camelot distance, tempo gap, how many of six voices repeat the last record, adjacency, energy against the hour) -- and a fourth reads the arrangement at section level. Requests act at once: the first shelves any planned successor and cuts the playing record to its bar plus 40; the CODE box queues a code through the same doors; `deskLive()` keeps all three from acting on a night that is over.
+
+## 8.5 Playing the material
+
+Every record arrives with its section map, so the DJ treats it as a vinyl DJ treats a known record.
+
+- **Phrase alignment**: blends start on 8-bar boundaries; the incoming starts at its top (its intro is part of the blend), except where a move dictates otherwise (a double drop enters at its first peak bar, a slam at its first section with kick and bass).
+- **Mid-track hands**, at phrase downbeats (`bar % 8 == 0`) with p=.09 (wizard .18) x1.9 on static sections x1.6 under an active cue x the persona's gesture factor: an echo throw, a filter dip (180 Hz, Q 4), a hat choke, a low cut, a mid scoop, an isolator stab, a drive throw, a scratch on a record with a vocal. The isolator moves share one writer (`bandGesture`): each takes its bands' **lease** for its length or does not fire, so two gestures never own a band at once; `bandWatch` rescues a band left down for 12 s. A **pre-drop bass cut** takes the lows for the last four bars before 35% of drops.
+- **The rewind** (p .05, wizard .15, x the persona's factor) fires at bar 18 of a fresh record and spins back to bar 16; the **acapella throw** (p .4) lands two bars into a breakdown with a different, key-matched vocal, never on a speech record or after a breakdown shift; the **beatless interlude** comes once a night when the arc sits at 5 or under after six records (p .12), and is spent when it is heard; the night's own **motif** is quoted by a commission every 45 minutes; about one record in eight carries a **live jam** (eight rides -- filter grab, chord wah, tilt bend, resonance scream, echo ride, pump ride, pitch lurch, drive ride -- scaled 0-200% by the JAM RATE dial).
+
+## 8.6 The transitions
+
+**The tempo gate.** A gap of 14 BPM or less is blended. Wider upward, or more than 24 downward, is a **slam**: a tape spin-down on its own layer (to 0.49 s over 1.6 bars) with a reversed cymbal, a cold tempo jump, the incoming at its first section with kick and bass. A gap of 15-24 downward is **ridden down**: the pre-match walks the outgoing tempo down a BPM a bar and lands a normal blend at the new tempo. The **pre-match** starts `min(endBars-8, blendCapFor + ceil(min(30,|gap|)))` bars before the end for gaps of 1-30, so most blends begin already matched.
+
+**The blend length** is `32 - round(2.5 x |gap|)`, clamped 12-32, scaled by the persona (8-48), floored to a multiple of 8, capped by the bars left and the incoming piece's mix-out floor, and capped at 8 whenever wizard techno is on either deck; under 24 bars the beatmatch ramps faster.
+
+**The cascade** at a commission's completion: (1) the tempo gate; (2) a chapter jump, a gap of 3 or more, or a four-floor/broken change -> a **bespoke bridge**, a 56-bar drums-only record composed in the incoming key and style at the midpoint tempo, sculpted 16/8/16/16 with a station ID at bar 4 (skipped for user requests: the floor asked *now*); (3) both decks at 138 BPM or more, p .18 -> a **double drop** (the incoming at its first peak bar, the last 8 bars together); (4) otherwise **the blend**: an equal-power crossfade plus one **move** -- bass swap .20, highs early/lows late .10, highpass bleed-out to about 6 kHz .12, lowpass unfold .12, radio-thin entry from 2.4 kHz .10, burnout (the outgoing overheats, drive wet up to .55) .06, plain .30. Wizard techno has its own table (the CUT .40, bass swap .20, hi trade .15, plain .25), and records that drew the loop roll another (the roll .30, bass swap .20, hi trade .15, plain .35).
+
+**Kick discipline**, under every move that does not steer the lows itself: the incoming's low band is held at zero through the first half of the blend and the decks trade low ends in about a beat at the midpoint (forced back by three quarters at the latest), so two kicks never share the sub. A record's end is the deck's, not the composition's: `d.cutBar` (set by FORCE, a request or a code; a second FORCE cuts further) and `endBar(d)` decide where a record stops.
+
+## 8.7 Closing and safety
+
+**CLOSE THE NIGHT** is one plan (`closingPlan`): close in the key the outgoing record mixes *out* of, inside the tempo window, never above where the set already is, and -- among the seven closing styles -- relax the style rather than the tempo if none can come down that far. The closer has energy 2 and a doubled outro; `masterFade` (after the volume) fades the last six bars, and the transport stops four seconds of audio after the end (`atTime`, then `stopClock` and `AC.suspend`), live as in a render; the night review is filed and the resume snapshot cleared. **JAM** freezes the set into one endless evolving record. The **watchdog** and **auto-ECO** are in section 2.2. **Resume the night**: a snapshot every 10 s holds the clock, the playing code, style, persona and producer rotation, the learned bias, crowd, arc, variance, tempo window, pump, theme, trim, jam, vinyl, FOREGROUND, the motif and the interlude flag; the set history (its last 400) is restored from its own key; a night resumes within 24 hours, its interrupted record from its code at its top.
+
+## 8.8 What a night leaves behind
+
+The **set history** with exact-replay codes; a **.cue sheet** aligned to a recording started at the set's open; the **setlist JSON**; the **night review** (markdown: statistics and house-journalist prose); a **MIDI export** of any record -- for a record with a music recipe, its performed events (PPQ 480: bass on channel 2, chords 3, pad 4, vocal 5, lead 6, arp 7, music box 8, drop riff 9, drums 10, modular 11; the older drums-10, bass/chords/lead/arp 1-4 layout only for records without one); and the **radio edit** of any code (section 2.3).
+
+---
+
+# 9. Set-level services and I/O
+
+## 9.1 MIDI clock out
+
+Web MIDI has no clock primitive, and a naive timer at the tick rate drifts. `midiClockPump` keeps an **absolute** schedule: `next` accumulates exact intervals from the moment it was enabled, every tick that is due is sent when the pump wakes (at most 24 at once), and it wakes both on its own timeout and on the Worker's tick -- so a throttled timer costs jitter, never drift. The BPM is re-read every tick, so hardware follows pre-matches, ride-downs, slams and the tempo wander; START (0xFA) on enable, STOP (0xFC) on disable, never during a render.
+
+## 9.2 MIDI in
+
+One LEARN mode: touch an on-screen control, move a hardware control, and it is bound -- a CC to a range input (through synthesised `input` events), a note to a button (`click`). What can be learned is every range input and every button with an id (or a `data-ch`/`data-b`); the mixer's M and S buttons and the dropdowns cannot. Because hardware drives the same DOM events as the mouse, there is no second control API.
+
+## 9.3 Recording
+
+The recorder taps the output after the finisher through an **AudioWorklet** (`RECORD_TAP_PROCESSOR`, 4096-frame blocks), off the main thread, so a busy page drops animation frames rather than audio; a ScriptProcessor is the fallback where the worklet cannot load. Three modes: a quick in-memory 24-bit WAV; a long lossless 24-bit WAV streamed to a folder in hourly parts (~950 MB a part at 44.1 kHz); and Opus at 192 kbps in 10-second chunks (WebM, falling back to MP4/AAC). Stopping drains: the tap is detached, every queued write finished, the header patched.
+
+## 9.4 The meter
+
+The ≈LUFS readout follows BS.1770: the two-stage K-weighting pre-filter, a per-channel mean-square sum (not the analyser's mono downmix, which under-reads by 3 dB on centred material and nearly 6 on wide), 400 ms momentary and 3 s short-term windows taken on the audio clock (one sample per 95 ms or more, so its windows are the length they claim on any display), absolute (-70) and relative (-10) gating; it runs from `tick()` while the tab is hidden.
+
+## 9.5 The ears
+
+While one deck plays alone, the short-term loudness is attributed to it; after twelve readings the record's mean is compared with the set's running average (an exponential average, .85/.15) and the deck trim corrected once, at most 3 dB, over two seconds (a correction under 0.7 dB is skipped). The correction feeds a **learned bias** (.7/.3) applied to every later record's starting trim, and `deckTrim` keeps the bias a record was measured with. Because K-weighting under-hears the sub octave, a low-band term from the spectrum (up to +5 dB perceived) is added first, so sub-heavy records are trimmed *down*.
+
+## 9.6 Vinyl night
+
+A re-skin of the whole set as records: a wow floor (flutter at least .0011), a surface-noise floor (the bed at least .05) over a generated 8-second stereo surface -- about 42 candidate dust ticks a second breathing at 0.55 Hz, three pops a loop, a little air -- and a **needle drop** on every fresh load, on its own layer, before the deck fades in.
+
+## 9.7 A tuning post-mortem: the low end (v1.161)
+
+The one significant listening correction of the early system: bass read as dominant and the mix as faintly saturated. The causes were structural, not of taste -- low-end stacking (bass sub layers, chord sub-octave roots, the rumble, a +1.5 dB finisher shelf), the K-weighted ears pushing sub-heavy records *hotter*, and an always-on saturation floor. The fixes (the shelf to 0.7 dB, the clip to unity drive, a lower saturation floor, the ears' low-band term) stand; the bass fader default is 63% now. The lesson is architectural: **closed-loop gain systems inherit the blind spots of their weighting curve.** Later versions applied it twice more: the level plan (v1.456) measures every instrument with the same meter the ears use, and the chord lane's guard is held to a backstop by a sound test rather than by assumption (v1.461).
+
+---
+
+# 10. The UI and visualization layer
+
+## 10.1 One frame loop, budgeted
+
+All visuals run off one `requestAnimationFrame` loop (`uiLoop`) with a frame counter, and every display owns a cadence:
+
+| Cadence | Work |
+|---|---|
+| every frame | playhead blits (pattern grid, arrangement), the big VU, the spectrum, the floor, the per-channel meters (ECO: meters every 3rd frame, the rest every 2nd) |
+| self-gated | the LUFS sample (every 95 ms or more of audio time; its readout every 5th sample), the arc panel (4 Hz) |
+| frame %6 | the bed, drone and speech levels re-asserted |
+| %10, %15, %30, %45, %60 | the floor readout; the like lights; the persona block and the scheduling readout; the set timeline; the night phase -- each on its own offset so no two land on one frame |
+| timers | `bandWatch` (1 s), the resume snapshot (10 s); the watchdog runs in `tick()` |
+
+Per-frame work looks an element up once and writes only on a change (v1.399-v1.400); a folded panel's meters are skipped while it is closed.
+
+## 10.2 How each visual gets its data
+
+- **Spectrum**: two analysers after the finisher (fftSize 2048, smoothing .8) -- what is drawn is what leaves the box; analysers are dead ends, so metering never touches the sound.
+- **Big VU**: the sample peak with a .86 fall and a peak hold, 32 segments over -48..0 dB.
+- **Per-channel meters**: one analyser per mixer channel (25, fftSize 512, peak-reading), fed by the voices' taps -- composition activity per voice, not bus levels.
+- **Pattern grid**: the record's patterns under a bar with every lane playing (so not a claim about this instant); the playhead from stamps the scheduler pushes as it schedules. The line under it names whichever gate is resting a lane right now, in that gate's own words (`laneResting`).
+- **Arrangement**: the playing record as a DAW overview -- one lane per voice the record owns, from the same masks and gates the scheduler reads -- and under it the **segment-motion plan**, one row per kind of move, its value against a home line, each move's span shaded with its size, a hover saying what it does, by how much, over which bars. Rendered once per record to an offscreen canvas; only the playhead is drawn per frame.
+- **Timeline**: one block per played record (height = energy), the phase bands behind, a line through the played energies. (The set-arc panel draws the bare sinusoid, not the arc with its phase lean -- a known gap.)
+- **Logs**: the composer log and the DJ log; the **hands strip** (at most five pills, so the layout never moves); the session panel's scheduling, audio-graph, caught-failure and mode reports, printed in full by a click on the SCHEDULER row.
+
+## 10.3 How the UI drives the core
+
+1. **Continuous controls -> owners.** Faders write the `MIX` table, read by `lvl()` when a note spawns; FX, GEQ and filters write through their owners with `setTargetAtTime`. No control writes composition state.
+2. **Buttons -> flags read at musical boundaries.** LOOP holds a bar bit-identically (the bar's mutations are seeded); FORCE sets the deck's `cutBar` (a second press cuts further) and lets the transition machinery act; JAM, VINYL, CLK and ECO toggle modes; REQUEST and CODE act at once through the commission's doors. Lit buttons are painted from state every frame (FORCE also clears after 240 s or when its record leaves).
+3. **Core -> UI is fire-and-forget**: log lines, pills, canvas invalidations.
+
+**The mixer**: 25 channels -- the FX row since v1.458 -- each with a meter, M (double-click: solo) and S; MUTE ALL is a toggle; folded by default, with a strip of every channel's meter visible either way. **Muted is silent**: every voice that plays a note reads its level through `lvl()`, the risers, impacts, reverse cymbals, breath and siren included (`tests/bt-muted-is-silent.js`). Three view modes (full, compact, quiet) stop the work of what they hide, not only its display. Custom dropdowns keep a hidden native select and implement the ARIA combobox pattern.
+
+---
+
+# 11. The hard laws
+
+1. Rumble never exceeds 4.5% of full scale (wizard techno 5%, big room techno 5.5%, hard techno 6.5%).
+2. Harmony is minor-led: the plain minor chord voiced 9-b3-5 with the root left to the bass, rootless where the bass owns the root; major only where a style declares it (filter house, chillwave) or by a style's own odds (thirteen more).
+3. Acid always runs a 303; electro breaks never does; bass models come only from the style's pool.
+4. Empty sample folders mean silent layers. No synthesis stand-ins.
+5. Harmony is a plan, not a progression: one chord by default, at most one device (with an optional phrase-end lift or tonic pedal); only the gear change leaves the key, and it rewrites the record so the DJ mixes out of the *shifted* key.
+6. The lead never plays during a vocal or spoken sample; vocal and spoken never overlap (a 4.2 s exclusion); speech records own the voice slot.
+7. The synthesized kick and sub own the low end: breaks highpassed at 110 Hz, sampled kicks layer but never replace, the outgoing deck surrenders its lows in every blend.
+8. Four-floor styles get exactly 0/4/8/12, repaired if violated, unless the broken cut licenses the fourth beat; the bass stays off the downbeat unless its character's anchor licence puts a root there; open hats stay two steps apart.
+9. Tempo travels 84-176 BPM at no more than 3 BPM per handover (6 on jumps); a gap wider than 14 upward or 24 downward is slammed, 15-24 downward is ridden down and then blended; nothing wider is ever blended.
+10. Keys move +/-1 Camelot (or the planned journey, or the +2 lift); acapella throws are key-matched too. Replaying a code, a favourite or a history entry ignores key distance -- the listener asked for that record.
+11. User requests beat everything: the walk, themes, phases, in-flight commissions.
+12. The same recipe always yields the same record.
+13. Every section of a record's body has a melodic or harmonic part in front of the pad (v1.460).
+
+And the engineering laws the recent versions wrote down, each held by a suite: **one owner per setting**; **a stage nobody hears is not processed**; **the instrument does not decide its lane's level** (the level plan); **a guard is a backstop**; **a voice saturates with the strike, never with a tone move**; **muted is silent**; **one clock** (a step's writes are timed at the step); **no catch is silent**; **every mode a style asks for exists**; **tests ask the engine, not its source**.
+
+---
+
+# 12. Corpus pipelines and extension points
+
+## 12.1 Offline training pipelines
+
+Everything learned is trained offline and shipped as compact tables; the browser never trains anything.
+
+| Model | Source | Ships as | Feeds |
+|---|---|---|---|
+| WaivOps drum tables | CC BY 4.0 audio loop datasets, band-split onset detection (low band the kick; mid the clap, snare and percussion gated by each loop's instrument inventory; high the hats, a sustain ratio separating open from closed), quantised per file tempo | `waivops-tables.js`: families tech, house, tr9, tr8, groove (Groove MIDI: ride, fills), nrg; the ensemble phrases and per-lane timing | drum patterns, velocity contours, ensemble phrases, timing |
+| NRG-CP stab rhythms | EDM chord-progression MIDI files, parsed for where chords strike | the nrg family | chord stab timing (60%, weighted by fit to the record's kick and hats) |
+| FOLKMEL | ~13,000 notes of Nottingham folk tunes (ABC) | ~5 KB, embedded | lead hooks, the anthem |
+| FOLKRUN | the reels alone | ~2.5 KB, embedded | running arp lines |
+
+The ABC pipeline (parse, strip chords and ornaments, transpose to the tonic, scale degrees over two octaves with chromatic notes breaking chains, an order-2 Markov table pruned to 90-95% of its mass, opening pairs and the cadence histogram) is retraining-ready; its sources and scripts live with the working files, not in the app's folder. The drum pipeline (`waivops_audio_patterns.py`) and its source datasets are in the project's `waivops/` folder.
+
+## 12.2 Extending the system
+
+- **A style is a registry entry**: a profile in `STYLE_PROFILE_DATA`, and where it has one a contract, a composition row, motion and appetite rows, archetypes, a bass character -- plus its edges. TC8 names a style by name; TC7 indexes the list, so the list stays append-only for old codes.
+- **An enabler accepts `true` or a probability**, and neighbours may borrow it at their own odds.
+- **A new voice** gets a variant row in the level plan: measured by the level lab, calibrated in `LEVEL_CAL`, held by `se-level-plan`. A new mode a style can ask for must exist in its voice.
+- **A new corpus model** follows the FOLKMEL recipe: train offline, embed a pruned table, walk it with the record's own seeded stream, map degrees through the style's scale at the last moment.
+- **The fork surface**: everything below the Composer -- scheduler, decks, transitions, mastering, UI -- is genre-agnostic, apart from a few places where the DJ names wizard techno and dub techno (their blend caps, transition tables, gesture and rewind odds).
+
+---
+
+# 13. Verification
+
+- **The harness** (`tests/lib/harness.js`, v1.455): every suite evaluates the app's own script, held in memory, with the corpus loaded, against a mock audio graph that records every connection and node kind (and, in `ended` mode, every source's start and stop, so the sweeper runs), a mock page that knows exactly the page's ids, and an offline context that renders. Suites can run in parallel.
+- **The runner** (`tests/run-all.js`): 77 suites, three at a time, the ones that time themselves (`@serial`) alone afterwards, behind a pre-flight that catches a backtick inside an eval'd template. `--sound` adds the sound tier.
+- **The sound tier** (`tests/sound/`, 6 suites): renders stretches of real records through the real engine (`musicRenderJob`) on a Web Audio emulator for Node (`tools/wa2.js`) and measures the audio: a render is clean and repeatable sample for sample, the rhodes barks without fuzz, the chord space and the organ's tone move are heard, the level plan holds, a resampled lane sits at the plan with its guard idle.
+- **The tools**: `tools/render-song.js` (with `report.js` and `diff.js`: per section, every waveshaper's drive and distortion, every compressor's and guard's work), `timing-census.js` (which writes land before their music), `param-census.js` (who writes what), `lane-balance.js` (where each lane sits in the mix), `chord-lab.js`, and the libraries under `tools/lib/` (song, chord, levels, loudness, balance, page).
+- **The fingerprint** (`tests/ax-stream-fingerprint.js`): every field of 200 composed records, digested; a deliberate change to the composer moves its baseline and adds a line to its LOG.
+- **The conventions**: a suite asks the engine what it does, not its source what it says; every census carries a control -- a planted defect it must see -- so a passing census is known to be able to fail; changes are measured before and after, at the scale of the claim; the script stays pure ASCII.
+
+---
+
+# 14. What changed since v1.387
+
+- **v1.388-v1.400 -- what plays and what is heard.** A readout naming why a written lane is silent, and FOCUS off by default; segment motion moved onto the lanes that can be heard; the chord and pad lanes made two instruments (the "wash" removed); the shared hall per deck; guards that report what they catch; perc 2's per-record colour; sampled kit roles choked; framing sections no longer taken for breakdowns; heavy work off the scheduler's tick; the paint loop's costs.
+- **v1.401-v1.410 -- an external review, and determinism.** The boot order and the radio edit; `deskLive`; the interlude spent when heard; media tracked from request to decode; the four sample caches; the music layer folded into the engine; band leases; the recorder's AudioWorklet tap; the cut belonging to the deck (`d.cutBar`); the render's residual randomness removed (`RND` re-seeded per step); the bass measured through the planner.
+- **v1.411-v1.437 -- the bass.** The anchor licence, the calm line, the sub's characters, who owns the bottom (the low-end classes, measured), the bassline floor, note length from the gap, per-style rhythm skeletons (authored and derived), accents and slides, no third on the downbeat, the sub's sine at 40 Hz or above, a lifted bass keeping its sub; the fingerprint widened to the whole record; and the **MUSIC_KNOWLEDGE registry** (v1.433), which left the music unchanged.
+- **v1.438-v1.454 -- harmony and motion.** The harmonic floor and the declared chord quality; pads that sustain, and two new pad voices; struck instruments held like a keyboard; no chord sub-octave under a playing bass; every chord engine rebuilt and set to one loudness; the hit brightening the tone. Segment motion made audible: the musical lanes first, peaks and builds rising, the whole-groove filter ride, ramps as phrases at section edges, homecomings, the plan drawn in the arrangement view, chord moves reaching the instrument, the rhodes bark, the space move as a distance move, the organ's drawbars.
+- **v1.455-v1.459 -- the engine's own discipline.** The tests rebuilt on one harness, asking behaviour, with a sound tier; one owner per setting; only what is heard is processed; the level plan, and the percussion in it at the hats; the transition FX on a mixer channel, and muted made silent; one clock for the music; no silent catch, and one register of modes; the five largest functions in parts.
+- **v1.460-v1.461 -- by listening.** Harmony in every section of the body; segment motion much more pronounced (a direction bug that held the groove filter to its minimum fixed, every move larger, the chord lane's headroom shared); the curation that had silently stopped running repaired; the isolator gestures given one writer; the resampled chord performance's drive and velocity fixed and calibrated, so its lane no longer runs into its guard.
+
+*End of document.*

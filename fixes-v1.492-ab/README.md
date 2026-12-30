@@ -1,0 +1,46 @@
+# v1.492 before / after: the modular lane
+
+Rendered offline on the Web Audio emulator with the full chain and the sample library, at the MOTION default. Each pair is the
+same record and the same 8 bars, rendered by today's page twice: "v1.491" with `MODULAR_VARIETY.on=false` -- v1.491's patch to
+the bit (with the switch off a record composes exactly as v1.491 composed it) -- and "v1.492" as it plays now. Only the modular
+lane differs between the two files of a pair.
+
+- `*-modular-solo-*`: the modular lane soloed (the mixer's own solo), through its echo and the master chain.
+- `*-full-mix-*`: the same bars, the whole record (four of the ten). The lane is an accent: listen for it under the drums.
+  Each pair's loudness is the same within 0.03 LU.
+
+Until v1.492 every record's modular was the same kind of patch -- a short sine-based blip through a low-pass gate, at
+sixteenths, from a pool of fifths and octaves, into one echo -- in all fifteen styles that grow one. Now each record draws one of
+ten families from its style's palette, and a way of playing of its own.
+
+| family | record | bars | v1.491 | v1.492 | listen for | solo LUFS (v1.491 -> v1.492) |
+|---|---|---|---|---|---|---|
+| blip | trance 2767442076 | 16-23 | ring x1.62 / LPG 97ms / register 16 (mut 27%/bar) / delay 0.375b | ring blip / register 16 (mut 7%/bar) at 16ths, random / fifths pool / delay 0.375b fb 48% | still the blip -- the same ring-modulated sine through its low-pass gate -- but played the v1.492 way: fewer mutations (7% a bar, it was 27%), its own echo (feedback 48%, a 3.2 kHz loop) and a smaller send (.34, it was .5). The closest pair of the ten | -29.3 -> -26.9 |
+| bongo | deep minimal 1401182142 | 16-23 | fold x1.414 / LPG 147ms / register 8 (mut 18%/bar) / delay 0.375b | bongo / register 10 (mut 14%/bar) at 8ths, euclid / fifths pool / delay 0.75b fb 42% | a pitched wooden knock: a sine struck through a resonant low-pass with a 7-semitone drop and a click, at eighths, in a 10-step Euclidean loop that drifts against the bar, into an echo of three sixteenths | -28.6 -> -26.2 |
+| ping | dub techno 1683695432 | 16-23 | ring x2.76 / LPG 184ms / register 12 (mut 29%/bar) / delay 0.75b | ping / register 16 (mut 10%/bar) at 8ths, euclid / fifths pool / delay 1.5b fb 72% | an FM ping that rings a third of a second, at eighths, with the cross-clocked second register, into a long dark dub echo (1.5 beats, feedback 72%, the loop at 1.3 kHz) | -27.3 -> -27.1 |
+| modal | tech house 255834769 | 16-23 | xfm x0.618 / LPG 151ms / register 12 (mut 31%/bar) / delay 0.375b | modal / register 8 (mut 9%/bar) at 16ths, euclid / fifths pool +12 / delay 0.375b fb 48% | a struck glass resonator -- four partials ringing about 0.7 s -- with a soft mallet, an octave up, alternating left and right, on a Euclidean 8-step loop with the second register | -25.4 -> -22.7 |
+| pluck | psytrance 3063295126 | 16-23 | xfm x1.26 / LPG 178ms / register 12 (mut 24%/bar) / delay 0.75b | pluck / register 16 (mut 21%/bar) at 8ths, random / octaves pool -12 / delay 0.375b fb 50% | an east-coast saw pluck through a swept resonant lowpass, an octave down (the octaves pool), at eighths, ratcheting now and then, alternating left and right | -26.9 -> -28.4 |
+| zap | electro breaks 2528091684 | 32-39 | ring x1.62 / LPG 107ms / register 12 (mut 31%/bar) / delay 0.375b | zap / register 16 (mut 14%/bar) at 16ths, euclid / scale pool +12 / delay 0.5b fb 43% | a folded chirp falling two and a half octaves in 15 ms, to an octave under its note; an octave up and drawn from the record's scale, sixteenths on a Euclidean loop plus the second register, ratchets | -25.1 -> -26.3 |
+| noise | dubstep 140 774554833 | 16-23 | fold x2.33 / LPG 55ms / register 8 (mut 14%/bar) / delay 0.375b | noise / register 16 (mut 9%/bar) at dotted 8ths, random / fifths pool / delay 1b fb 40% | tuned noise: a band of noise three times the note, ring-modulated, at dotted eighths (it phases against the bar), into a one-beat echo | -37.7 -> -31.5 |
+| drone | ambient techno 2862009561 | 16-23 | xfm x1.62 / LPG 133ms / register 8 (mut 17%/bar) / delay 0.75b | drone / register 16 (mut 13%/bar) at 8ths, random / scale pool / delay 0.75b fb 53% | two detuned oscillators (triangle and square) under a slow filter swell, held for each step and gliding between notes from the record's scale, wandering across the stereo field | -29.1 -> -31.4 |
+| bits | drum & bass 2802363285 | 16-23 | ring x1.26 / LPG 139ms / register 8 (mut 16%/bar) / delay 0.75b | bits / register 16 (mut 15%/bar) at 16ths, random / fifths pool +12 / delay 0.375b fb 35% | a hard FM strike through a 4-bit quantiser, an octave up, sixteenths on a random loop, ratchets on a fifth of the strikes | -24.6 -> -22.9 |
+| clank | hard techno 56503657 | 8-15 | xfm x3.14 / LPG 87ms / register 16 (mut 25%/bar) / delay 0.75b | clank / register 16 (mut 9%/bar) at 16ths, euclid / root pool +12 / delay 0.375b fb 23% | two squares at a cowbell's ratio through a bandpass, the root an octave up, sixteenths on a Euclidean loop plus the second register, alternating left and right, a short echo | -23.4 -> -26.9 |
+
+The solo levels differ from pair to pair because the patches do: the lane is calibrated family by family to sit where the blip
+sat on average (measured over 180 records, all families together 0.7 dB under), not record by record. Full mixes: deep minimal
+(bongo), dub techno (ping), electro breaks (zap) and hard techno (clank).
+
+## Codes
+
+To hear a whole record in the app, paste its code into TC8:
+
+- trance 2767442076 (blip): `TC8:eyJ2IjoxLCJyZWNpcGUiOnsic3BlYyI6eyJzZWVkIjoyNzY3NDQyMDc2LCJzdHlsZSI6InRyYW5jZSIsImJwbSI6MTM3LCJjYW1lbG90IjoxMCwiZW5lcmd5Ijo1LCJwcm9kdWNlcklkeCI6MCwicGVyc29uYUlkeCI6MH0sIm9wdGlvbnMiOnt9LCJyb29tIjp7ImJyZWFrIjoicGVuZGluZyIsInNwZWVjaCI6InBlbmRpbmciLCJ2b3giOiJwZW5kaW5nIiwic3Bva2VuIjoicGVuZGluZyJ9fSwic291cmNlcyI6e30sImNvcnB1cyI6Ijc4anMifQ`
+- deep minimal 1401182142 (bongo): `TC8:eyJ2IjoxLCJyZWNpcGUiOnsic3BlYyI6eyJzZWVkIjoxNDAxMTgyMTQyLCJzdHlsZSI6ImRlZXAgbWluaW1hbCIsImJwbSI6MTIzLCJjYW1lbG90Ijo4LCJlbmVyZ3kiOjYsInByb2R1Y2VySWR4IjowLCJwZXJzb25hSWR4IjowfSwib3B0aW9ucyI6e30sInJvb20iOnsiYnJlYWsiOiJwZW5kaW5nIiwic3BlZWNoIjoicGVuZGluZyIsInZveCI6InBlbmRpbmciLCJzcG9rZW4iOiJwZW5kaW5nIn19LCJzb3VyY2VzIjp7fSwiY29ycHVzIjoiNzhqcyJ9`
+- dub techno 1683695432 (ping): `TC8:eyJ2IjoxLCJyZWNpcGUiOnsic3BlYyI6eyJzZWVkIjoxNjgzNjk1NDMyLCJzdHlsZSI6ImR1YiB0ZWNobm8iLCJicG0iOjEyMSwiY2FtZWxvdCI6MTAsImVuZXJneSI6NSwicHJvZHVjZXJJZHgiOjAsInBlcnNvbmFJZHgiOjB9LCJvcHRpb25zIjp7fSwicm9vbSI6eyJicmVhayI6InBlbmRpbmciLCJzcGVlY2giOiJwZW5kaW5nIiwidm94IjoicGVuZGluZyIsInNwb2tlbiI6InBlbmRpbmcifX0sInNvdXJjZXMiOnt9LCJjb3JwdXMiOiI3OGpzIn0`
+- tech house 255834769 (modal): `TC8:eyJ2IjoxLCJyZWNpcGUiOnsic3BlYyI6eyJzZWVkIjoyNTU4MzQ3NjksInN0eWxlIjoidGVjaCBob3VzZSIsImJwbSI6MTI3LCJjYW1lbG90IjozLCJlbmVyZ3kiOjcsInByb2R1Y2VySWR4IjowLCJwZXJzb25hSWR4IjowfSwib3B0aW9ucyI6e30sInJvb20iOnsiYnJlYWsiOiJwZW5kaW5nIiwic3BlZWNoIjoicGVuZGluZyIsInZveCI6InBlbmRpbmciLCJzcG9rZW4iOiJwZW5kaW5nIn19LCJzb3VyY2VzIjp7fSwiY29ycHVzIjoiNzhqcyJ9`
+- psytrance 3063295126 (pluck): `TC8:eyJ2IjoxLCJyZWNpcGUiOnsic3BlYyI6eyJzZWVkIjozMDYzMjk1MTI2LCJzdHlsZSI6InBzeXRyYW5jZSIsImJwbSI6MTQ1LCJjYW1lbG90IjoxMiwiZW5lcmd5Ijo3LCJwcm9kdWNlcklkeCI6MCwicGVyc29uYUlkeCI6MH0sIm9wdGlvbnMiOnt9LCJyb29tIjp7ImJyZWFrIjoicGVuZGluZyIsInNwZWVjaCI6InBlbmRpbmciLCJ2b3giOiJwZW5kaW5nIiwic3Bva2VuIjoicGVuZGluZyJ9fSwic291cmNlcyI6e30sImNvcnB1cyI6Ijc4anMifQ`
+- electro breaks 2528091684 (zap): `TC8:eyJ2IjoxLCJyZWNpcGUiOnsic3BlYyI6eyJzZWVkIjoyNTI4MDkxNjg0LCJzdHlsZSI6ImVsZWN0cm8gYnJlYWtzIiwiYnBtIjoxMjgsImNhbWVsb3QiOjYsImVuZXJneSI6NywicHJvZHVjZXJJZHgiOjAsInBlcnNvbmFJZHgiOjB9LCJvcHRpb25zIjp7fSwicm9vbSI6eyJicmVhayI6InBlbmRpbmciLCJzcGVlY2giOiJwZW5kaW5nIiwidm94IjoicGVuZGluZyIsInNwb2tlbiI6InBlbmRpbmcifX0sInNvdXJjZXMiOnt9LCJjb3JwdXMiOiI3OGpzIn0`
+- dubstep 140 774554833 (noise): `TC8:eyJ2IjoxLCJyZWNpcGUiOnsic3BlYyI6eyJzZWVkIjo3NzQ1NTQ4MzMsInN0eWxlIjoiZHVic3RlcCAxNDAiLCJicG0iOjE0MCwiY2FtZWxvdCI6MTEsImVuZXJneSI6NiwicHJvZHVjZXJJZHgiOjAsInBlcnNvbmFJZHgiOjB9LCJvcHRpb25zIjp7fSwicm9vbSI6eyJicmVhayI6InBlbmRpbmciLCJzcGVlY2giOiJwZW5kaW5nIiwidm94IjoicGVuZGluZyIsInNwb2tlbiI6InBlbmRpbmcifX0sInNvdXJjZXMiOnt9LCJjb3JwdXMiOiI3OGpzIn0`
+- ambient techno 2862009561 (drone): `TC8:eyJ2IjoxLCJyZWNpcGUiOnsic3BlYyI6eyJzZWVkIjoyODYyMDA5NTYxLCJzdHlsZSI6ImFtYmllbnQgdGVjaG5vIiwiYnBtIjoxMjAsImNhbWVsb3QiOjExLCJlbmVyZ3kiOjYsInByb2R1Y2VySWR4IjowLCJwZXJzb25hSWR4IjowfSwib3B0aW9ucyI6e30sInJvb20iOnsiYnJlYWsiOiJwZW5kaW5nIiwic3BlZWNoIjoicGVuZGluZyIsInZveCI6InBlbmRpbmciLCJzcG9rZW4iOiJwZW5kaW5nIn19LCJzb3VyY2VzIjp7fSwiY29ycHVzIjoiNzhqcyJ9`
+- drum & bass 2802363285 (bits): `TC8:eyJ2IjoxLCJyZWNpcGUiOnsic3BlYyI6eyJzZWVkIjoyODAyMzYzMjg1LCJzdHlsZSI6ImRydW0gJiBiYXNzIiwiYnBtIjoxNzMsImNhbWVsb3QiOjMsImVuZXJneSI6NywicHJvZHVjZXJJZHgiOjAsInBlcnNvbmFJZHgiOjB9LCJvcHRpb25zIjp7fSwicm9vbSI6eyJicmVhayI6InBlbmRpbmciLCJzcGVlY2giOiJwZW5kaW5nIiwidm94IjoicGVuZGluZyIsInNwb2tlbiI6InBlbmRpbmcifX0sInNvdXJjZXMiOnt9LCJjb3JwdXMiOiI3OGpzIn0`
+- hard techno 56503657 (clank): `TC8:eyJ2IjoxLCJyZWNpcGUiOnsic3BlYyI6eyJzZWVkIjo1NjUwMzY1Nywic3R5bGUiOiJoYXJkIHRlY2hubyIsImJwbSI6MTQ3LCJjYW1lbG90IjoxMSwiZW5lcmd5Ijo2LCJwcm9kdWNlcklkeCI6MCwicGVyc29uYUlkeCI6MH0sIm9wdGlvbnMiOnt9LCJyb29tIjp7ImJyZWFrIjoicGVuZGluZyIsInNwZWVjaCI6InBlbmRpbmciLCJ2b3giOiJwZW5kaW5nIiwic3Bva2VuIjoicGVuZGluZyJ9fSwic291cmNlcyI6e30sImNvcnB1cyI6Ijc4anMifQ`

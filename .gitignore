@@ -1,0 +1,26 @@
+# Sample libraries: large, and not ours to redistribute
+samples/
+waivops/
+
+# Audio renders and listening files
+*.wav
+*.aif
+*.aiff
+*.flac
+*.mp3
+
+# Machine and sync noise
+.DS_Store
+*conflicted copy*
+indexNEW*
+
+# Old versions and superseded notes: kept locally, not published
+_backup/
+archive/
+
+# Output folders of the listening renders and A/B checks
+*-listening/
+*-ab/
+chord-audition/
+distortion-check/
+kick-gallery/
